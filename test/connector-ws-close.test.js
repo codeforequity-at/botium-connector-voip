@@ -128,6 +128,18 @@ test('a 487 setup retry does not carry the disconnect over to the retried sessio
   assert.match(h.messages[0].message, /closed unexpectedly/)
 })
 
+test('Stop() after a silence timeout still waits for the full recording', async t => {
+  const h = await createConnector(t, { VOIP_SILENCE_DURATION_TIMEOUT: 40000 })
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  h.ws.frame({ type: 'silence', data: { silence: [[60, 102, 42]] } })
+  assert.equal(h.connector.end, true)
+  const stopping = h.connector.Stop()
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
 test('websocket close after a remote hangup without a recording is not an error', async t => {
   const h = await createConnector(t)
   h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 3 })

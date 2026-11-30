@@ -440,6 +440,10 @@ class BotiumConnectorVoip {
     this.fullRecordAttachmentEmitted = false
     this.fullRecordState = createFullRecordingState()
     this.end = false
+    // Set only by terminal worker frames or socket close. `end` also flips on
+    // conversation-level ends (silence timeout) while the worker still owes the
+    // recording, so Stop() must not wait on `end`.
+    this.workerDone = false
     this.connected = false
     this.callDisconnected = false
     this.sipCallId = null
@@ -987,12 +991,14 @@ class BotiumConnectorVoip {
           debug(err)
           if (!this.wsOpened) {
             this.end = true
+            this.workerDone = true
             reject(new Error(`${this.sessionId} - Websocket connection to ${wsEndpoint} error: ${err.message || err}`))
           }
         })
         sessionWs.on('close', (code, reason) => {
           if (this._sessionGeneration !== sessionGeneration || this.ws !== sessionWs) return
           const reasonText = (reason && reason.toString()) || ''
+          this.workerDone = true
           if (this.stopCalled || this.end || this.callDisconnected) {
             // Unblocks the Stop() wait when the worker closes without a final recording frame.
             this.end = true
@@ -1283,6 +1289,7 @@ class BotiumConnectorVoip {
             this._emitBufferedFullRecordIfAny('error_buffered')
             _info('ws_error_msg', { sessionId: this.sessionId, message: parsedData.message || null, code: parsedData.code || null })
             this.end = true
+            this.workerDone = true
             reject(new Error(`Error: ${parsedData.message}`))
             sendBotMsg(new Error(`Error: ${parsedData.message}`))
           }
@@ -1369,6 +1376,7 @@ class BotiumConnectorVoip {
             // dropped when Stop() clears the PSST silence timer on teardown.
             flushPendingBotMsgs('fullRecordEnd')
             this.end = true
+            this.workerDone = true
           }
 
           if (parsedData && parsedData.type === 'agentPlaybackStarted') {
@@ -1471,6 +1479,7 @@ class BotiumConnectorVoip {
             }
             flushPendingBotMsgs('fullRecord')
             this.end = true
+            this.workerDone = true
           }
 
           if (parsedData && parsedData.data && parsedData.data.final === false) {
@@ -1735,6 +1744,7 @@ class BotiumConnectorVoip {
         this.ws = null
         this.wsOpened = false
         this.end = false
+        this.workerDone = false
         this.callDisconnected = false
         setTimeout(() => {
           establishCall().catch(err => reject(new Error('Error: ' + err)))
@@ -2643,7 +2653,7 @@ class BotiumConnectorVoip {
           finish()
         }, 100000)
         this._stopWaitInterval = setInterval(() => {
-          if (this.end) {
+          if (this.workerDone) {
             finish()
           }
         }, 100)
@@ -2670,6 +2680,7 @@ class BotiumConnectorVoip {
     if (this.ws === sessionWs) this.ws = null
     this.wsOpened = false
     this.end = false
+    this.workerDone = false
     this.convoStep = null
     this.firstSttInfoReceived = false
     if (this._convoStepListener) {
