@@ -140,6 +140,38 @@ test('Stop() after a silence timeout still waits for the full recording', async 
   assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
 })
 
+test('Stop() after a worker error frame still waits for the full recording', async t => {
+  const h = await createConnector(t)
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  h.ws.frame({ type: 'error', event: 'onError', message: 'Event processing error: boom' })
+  const stopping = h.connector.Stop()
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
+test('a worker error frame after Stop() does not cut off the full recording', async t => {
+  const h = await createConnector(t)
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  const stopping = h.connector.Stop()
+  setImmediate(() => h.ws.frame({ type: 'error', event: 'onError', message: 'Event processing error: boom' }))
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
+test('Stop() after a worker error frame ends on websocket close without a recording', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'error', event: 'onError', message: 'Disconnected because of error' })
+  const started = Date.now()
+  const stopping = h.connector.Stop()
+  setImmediate(() => h.ws.drop(1000))
+  await stopping
+  assert.ok(Date.now() - started < 1000)
+})
+
 test('websocket close after a remote hangup without a recording is not an error', async t => {
   const h = await createConnector(t)
   h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 3 })

@@ -440,9 +440,11 @@ class BotiumConnectorVoip {
     this.fullRecordAttachmentEmitted = false
     this.fullRecordState = createFullRecordingState()
     this.end = false
-    // Set only by terminal worker frames or socket close. `end` also flips on
-    // conversation-level ends (silence timeout) while the worker still owes the
-    // recording, so Stop() must not wait on `end`.
+    // Set only by recording frames or socket close. `end` also flips on
+    // conversation-level ends (silence timeout, error frames) while the worker
+    // still owes the recording, so Stop() must not wait on `end`. Error frames
+    // are not terminal: the worker keeps the call alive after non-fatal errors
+    // and always closes the socket once the call is finished.
     this.workerDone = false
     this.connected = false
     this.callDisconnected = false
@@ -1289,7 +1291,6 @@ class BotiumConnectorVoip {
             this._emitBufferedFullRecordIfAny('error_buffered')
             _info('ws_error_msg', { sessionId: this.sessionId, message: parsedData.message || null, code: parsedData.code || null })
             this.end = true
-            this.workerDone = true
             reject(new Error(`Error: ${parsedData.message}`))
             sendBotMsg(new Error(`Error: ${parsedData.message}`))
           }
