@@ -96,6 +96,7 @@ class NamoTurnGate {
 
     this.pendingStartedAt = null
     this.candidateVersion = 0
+    this._failed = false
     this.decisionTimer = null
     this.maxWaitTimer = null
     this.questionFlushTimer = null
@@ -245,6 +246,7 @@ class NamoTurnGate {
   }
 
   onFinalBuffered () {
+    if (this._failed) return
     const gapMs = this._recordFinalGap()
     if (this.turnState === TURN_SOFT_ENDED) this._reopenTurn('stt_final')
     this._maybeSplitOnOutlierGap(gapMs)
@@ -301,6 +303,24 @@ class NamoTurnGate {
 
   reset () {
     this.clearTimers()
+    this.candidateVersion++
+    this.turnState = null
+    this.pendingVadFlush = false
+    this.pendingVadResult = null
+    this.pendingVadReason = null
+    this.emitStableSatisfiedAt = null
+    this.lastDecisionComplete = false
+    this.lastEouProbability = null
+    this.maxWaitExtended = false
+    this.pendingStartedAt = null
+  }
+
+  /** Terminal failure: invalidate in-flight predicts and block further commits. */
+  failClosed () {
+    this._failed = true
+    this.clearTimers()
+    this.candidateVersion++
+    this.decisionChain = Promise.resolve()
     this.turnState = null
     this.pendingVadFlush = false
     this.pendingVadResult = null
@@ -637,10 +657,11 @@ class NamoTurnGate {
       ? joinedResult
       : await this.detector.predict(lastText)
 
-    if (version !== this.candidateVersion) {
+    if (this._failed || version !== this.candidateVersion) {
       this._info('namo_cohesion_stale', {
         evaluatedVersion: version,
         currentVersion: this.candidateVersion,
+        failed: this._failed,
         bufferedChunks: this._messages.length
       })
       return false
@@ -824,14 +845,15 @@ class NamoTurnGate {
   }
 
   async _evaluateCandidate (version) {
-    if (!this._messages.length || version !== this.candidateVersion) return
+    if (this._failed || !this._messages.length || version !== this.candidateVersion) return
     const text = this._joinedText()
     const result = await this.detector.predict(text)
 
-    if (version !== this.candidateVersion) {
+    if (this._failed || version !== this.candidateVersion) {
       this._info('namo_decision_stale', {
         evaluatedVersion: version,
         currentVersion: this.candidateVersion,
+        failed: this._failed,
         inferenceMs: result.inferenceMs
       })
       return
@@ -935,7 +957,7 @@ class NamoTurnGate {
   }
 
   _flushPending (reason, result) {
-    if (!this._messages.length) return
+    if (this._failed || !this._messages.length) return
     this.pendingVadFlush = false
     this.pendingVadResult = null
     this.pendingVadReason = null
