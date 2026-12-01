@@ -671,6 +671,9 @@ class BotiumConnectorVoip {
       commitNamoFlush,
       realFlush: flushBufferedBotMsgsImmediate,
       onNamoFailed: () => {
+        // Stale predict rejections from a prior Start must not poison this session.
+        if (connector._sessionGeneration !== sessionGeneration) return
+        if (connector.stopCalled) return
         connector._namoTurnFailed = true
         // Drop uncommitted text so Stop / disconnect / recovery cannot emit it.
         connector.botMsgs = []
@@ -694,6 +697,10 @@ class BotiumConnectorVoip {
         _info('namo_turn_handler_init_error', { sessionId: connector.sessionId, error: err && err.message })
         throw err
       }
+    }
+    // Namo init can download models; Stop (or a newer Start) may have won meanwhile.
+    if (connector.stopCalled || connector._sessionGeneration !== sessionGeneration) {
+      throw new Error('VoIP session stopped')
     }
     const armJoinSilenceTimer = () => connector.turnHandler.onFinalBuffered()
 
