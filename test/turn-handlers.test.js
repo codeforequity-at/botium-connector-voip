@@ -127,18 +127,28 @@ test('NamoTurnHandler inference error queues bot error without PSST fallback', (
   }
   const queued = []
   const events = []
+  let namoFailed = false
+  const flushed = []
   const ctx = {
     ...baseCtx(caps),
+    botMsgs: [{ messageText: 'should not flush' }],
     _info: (event, data) => { events.push({ event, data }) },
-    queueBotError: (err) => { queued.push(err) }
+    queueBotError: (err) => { queued.push(err) },
+    onNamoFailed: () => { namoFailed = true },
+    realFlush: () => { flushed.push('real') },
+    flushBufferedBotMsgs: () => { flushed.push('buffered') }
   }
   const handler = new NamoTurnHandler(ctx)
   handler._onInferenceError(new Error('onnx blew up'))
   assert.equal(handler.namoEnabled, false)
+  assert.equal(handler._failed, true)
+  assert.equal(namoFailed, true)
   assert.equal(queued.length, 1)
   assert.match(queued[0].message, /EOU\/Namo turn detection failed \(inference\)/)
   const failEvt = events.find(e => e.event === 'namo_model_error')
   assert.equal(failEvt.data.action, 'fail')
+  handler.forceFlush('flush:stop')
+  assert.deepEqual(flushed, [])
 })
 
 test('pcm16ToFloat32 scales samples', () => {

@@ -337,13 +337,24 @@ class BotiumConnectorVoip {
     this.caps = Object.assign({}, Defaults, userCaps)
     applyOtsLatencyProfile(this.caps, userCaps, Capabilities, Defaults)
     // Keep handler selection and connector PSST/EOU branches on the same mode.
-    const normalizedHandling = normalizeHandling(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
-    if (normalizedHandling) {
-      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = normalizedHandling
-    }
-    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = normalizeHandling(
+    const turnHandlerKey = normalizeHandling(
       this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU
     )
+    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = turnHandlerKey
+    let handlingKey = normalizeHandling(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
+    // Explicit PSST turn handler must not leave MESSAGE_HANDLING=EOU (worker STT URL /
+    // silence updates would stay on the EOU path while the timer handler is PSST).
+    if (turnHandlerKey === 'PSST' && (handlingKey === HANDLING_EOU || !handlingKey)) {
+      _info('voip_handling_aligned_to_psst_handler', {
+        sessionId: this.sessionId || null,
+        from: handlingKey || null,
+        to: 'PSST'
+      })
+      handlingKey = 'PSST'
+    }
+    if (handlingKey) {
+      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = handlingKey
+    }
     debug(this.caps.VOIP_STT_MESSAGE_HANDLING)
 
     const log = (event, data) => _info(event, { sessionId: this.sessionId || null, ...data })
@@ -431,6 +442,7 @@ class BotiumConnectorVoip {
 
     if (this._sttEndRecovery) this._sttEndRecovery.clear()
     this.stopCalled = false
+    this._namoTurnFailed = false
     this._sessionGeneration++
     const sessionGeneration = this._sessionGeneration
     this.recordingId = randomUUID()
@@ -658,8 +670,19 @@ class BotiumConnectorVoip {
       flushBufferedBotMsgs,
       commitNamoFlush,
       realFlush: flushBufferedBotMsgsImmediate,
+      onNamoFailed: () => {
+        connector._namoTurnFailed = true
+        // Drop uncommitted text so Stop / disconnect / recovery cannot emit it.
+        connector.botMsgs = []
+        connector.lastPartialBotMsg = null
+      },
       queueBotError: (err) => {
-        setTimeout(() => connector.queueBotSays(err), 0)
+        const gen = sessionGeneration
+        setTimeout(() => {
+          if (connector.stopCalled) return
+          if (connector._sessionGeneration !== gen) return
+          connector.queueBotSays(err)
+        }, 0)
       }
     }
 
@@ -685,6 +708,18 @@ class BotiumConnectorVoip {
     // final for the closing utterance. Must be called from every terminal
     // path before `this.end` is flipped.
     const flushPendingBotMsgs = (reason) => {
+      if (connector._namoTurnFailed) {
+        sttEndRecovery.clear()
+        this.botMsgs = []
+        this.lastPartialBotMsg = null
+        _info('stt_flush_noop', {
+          sessionId: this.sessionId,
+          reason,
+          outcome: 'namo_failed',
+          sttPartialCount: this.sttPartialCount || 0
+        })
+        return
+      }
       if (reason === 'callinfo_disconnected' &&
         (!this.botMsgs || this.botMsgs.length === 0) && this.lastPartialBotMsg) {
         sttEndRecovery.defer()
@@ -1572,10 +1607,14 @@ class BotiumConnectorVoip {
                   }
                 }
                 if (matched && this.botMsgs.length > 0) {
-                  sendBotMsg(joinBotMsg(this.botMsgs, this.joinLastPrevMsg))
-                  this.firstMsg = false
-                  this.joinLastPrevMsg = this.botMsgs[this.botMsgs.length - 1]
-                  this.botMsgs = []
+                  if (connector._namoTurnFailed) {
+                    this.botMsgs = []
+                  } else {
+                    sendBotMsg(joinBotMsg(this.botMsgs, this.joinLastPrevMsg))
+                    this.firstMsg = false
+                    this.joinLastPrevMsg = this.botMsgs[this.botMsgs.length - 1]
+                    this.botMsgs = []
+                  }
                 }
               }
             }

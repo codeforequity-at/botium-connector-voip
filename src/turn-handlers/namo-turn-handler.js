@@ -65,6 +65,9 @@ class NamoTurnHandler {
     this.namoEnabled = false
     this._failed = true
     this.gate.failClosed()
+    if (typeof this.ctx.onNamoFailed === 'function') {
+      this.ctx.onNamoFailed({ phase })
+    }
     const detail = (err && err.message) || String(err || 'unknown error')
     const message = `EOU/Namo turn detection failed (${phase}): ${detail}`
     _info('namo_model_error', {
@@ -122,6 +125,8 @@ class NamoTurnHandler {
   }
 
   forceFlush (reason) {
+    // Terminal Namo failure: never emit uncommitted buffer via Stop/disconnect flush.
+    if (this._failed) return
     if (this.namoEnabled) {
       this.gate.forceFlush(reason)
     } else if (this.ctx.botMsgs && this.ctx.botMsgs.length > 0) {
