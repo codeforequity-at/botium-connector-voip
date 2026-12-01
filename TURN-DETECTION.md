@@ -4,8 +4,8 @@
 
 | Value | STT finals | Turn commit |
 |-------|------------|-------------|
-| **EOU** (recommended) | Buffered in `botMsgs` | End-of-utterance gate + TEN VAD only (`commitNamoFlush`); no VoIP worker `setSttSilenceDuration` |
-| **PSST** / **JOIN** / **CONCAT** | Buffered | With `VOIP_STT_TURN_HANDLER=EOU`, **PSST** handling is normalized to **EOU** on connector validate |
+| **EOU** (recommended) | Buffered in `botMsgs` | Namo end-of-utterance gate + TEN VAD (`commitNamoFlush`); no VoIP worker `setSttSilenceDuration` |
+| **PSST** / **JOIN** / **CONCAT** | Buffered | Silence-timer `PsstTurnHandler` (real PSST); worker `setSttSilenceDuration` when PSST |
 | **ORIGINAL** | Immediate emit | End-of-utterance gate not used |
 | **SPLIT** | Immediate per sentence | End-of-utterance gate not used |
 
@@ -69,9 +69,9 @@ VAD **speech start** (or another STT final) during `soft_ended` reopens the turn
 - **Short-segment merge** — `VOIP_NAMO_VAD_SHORT_SEGMENT_MERGE_MS`.
 - **DTMF echo** — digit-only STT after agent DTMF suppressed.
 
-## PSST fallback
+## Namo failure (EOU selected)
 
-If Namo model init or inference fails, the connector disables Namo and uses the legacy PSST silence timer (`VOIP_NAMO_FALLBACK_HANDLING`).
+When **EOU** is selected, Namo init or inference failure **does not** fall back to PSST. The connector raises a clear error (`EOU/Namo turn detection failed (…)`) and logs `namo_model_error` with `action: fail`. Select **PSST** explicitly to use the silence timer.
 
 ## Manual verification (OTS logs)
 
@@ -79,7 +79,8 @@ If Namo model init or inference fails, the connector disables Namo and uses the 
 2. Expect per bot turn: `stt_final` → `namo_candidate_received` / `namo_decision` → `namo_flush`.
 3. No VoIP worker `setSttSilenceDuration` while handling is EOU; `voip.psstTimerArmed` from the gate should include `strategy: EOU`.
 4. **ORIGINAL** chatbots should still emit on each final without `namo_decision`.
-5. Force Namo failure (invalid model path): `namo_model_error` then PSST fallback timers / flush.
+5. Force Namo failure (invalid model path): `namo_model_error` with `action: fail` and session error — no PSST timers.
+6. Set handling **PSST**: expect `PsstTurnHandler` / worker `setSttSilenceDuration`, no Namo gate.
 
 ### ATT / ST9 validation targets (after tuning)
 

@@ -335,16 +335,6 @@ class BotiumConnectorVoip {
     const userCaps = this.caps || {}
     this.caps = Object.assign({}, Defaults, userCaps)
     applyOtsLatencyProfile(this.caps, userCaps, Capabilities, Defaults)
-    const turnHandlerKey = String(this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU).toUpperCase()
-    const handlingKey = String(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] || '').toUpperCase()
-    if (turnHandlerKey === HANDLING_EOU && handlingKey === 'PSST') {
-      _info('voip_handling_legacy_composite', {
-        sessionId: this.sessionId || null,
-        from: 'PSST',
-        to: HANDLING_EOU
-      })
-      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = HANDLING_EOU
-    }
     debug(this.caps.VOIP_STT_MESSAGE_HANDLING)
 
     const log = (event, data) => _info(event, { sessionId: this.sessionId || null, ...data })
@@ -658,14 +648,20 @@ class BotiumConnectorVoip {
       },
       flushBufferedBotMsgs,
       commitNamoFlush,
-      realFlush: flushBufferedBotMsgsImmediate
+      realFlush: flushBufferedBotMsgsImmediate,
+      queueBotError: (err) => {
+        setTimeout(() => connector.queueBotSays(err), 0)
+      }
     }
 
     connector.turnHandler = createTurnHandler(connector.caps, Capabilities, turnHandlerCtx)
     if (connector.turnHandler && connector.turnHandler.init) {
-      connector._turnHandlerInitPromise = connector.turnHandler.init().catch((err) => {
+      try {
+        await connector.turnHandler.init()
+      } catch (err) {
         _info('namo_turn_handler_init_error', { sessionId: connector.sessionId, error: err && err.message })
-      })
+        throw err
+      }
     }
     const armJoinSilenceTimer = () => connector.turnHandler.onFinalBuffered()
 

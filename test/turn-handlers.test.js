@@ -2,6 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { createTurnHandler } = require('../src/turn-handlers/create-turn-handler')
 const { NamoTurnHandler } = require('../src/turn-handlers/namo-turn-handler')
+const { PsstTurnHandler } = require('../src/turn-handlers/psst-turn-handler')
 const { getTurnAudioFloat32, pcm16ToFloat32 } = require('../src/turn-handlers/turn-audio')
 const {
   bundledModelPath,
@@ -23,22 +24,101 @@ const Capabilities = {
   VOIP_STT_MESSAGE_HANDLING_DELIMITER: 'VOIP_STT_MESSAGE_HANDLING_DELIMITER'
 }
 
-test('createTurnHandler always returns NamoTurnHandler', () => {
-  const ctx = {
-    botMsgs: [],
-    caps: { [Capabilities.VOIP_STT_TURN_HANDLER]: 'PSST' },
-    sessionId: 's1',
-    eventEmitter: null,
-    Capabilities,
-    _info: () => {},
-    debug: () => {},
-    markReplyTrace: () => {},
-    commitNamoFlush: () => {},
-    flushBufferedBotMsgs: () => {},
-    isJoinMethod: () => true
+const baseCtx = (caps) => ({
+  botMsgs: [],
+  caps,
+  sessionId: 's1',
+  eventEmitter: null,
+  Capabilities,
+  _info: () => {},
+  debug: () => {},
+  markReplyTrace: () => {},
+  commitNamoFlush: () => {},
+  flushBufferedBotMsgs: () => {},
+  isJoinMethod: () => true
+})
+
+test('createTurnHandler returns NamoTurnHandler for EOU', () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'EOU'
   }
-  const handler = createTurnHandler(ctx.caps, Capabilities, ctx)
+  const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
   assert.ok(handler instanceof NamoTurnHandler)
+})
+
+test('createTurnHandler returns PsstTurnHandler when MESSAGE_HANDLING is PSST', () => {
+  // UI historically always wrote TURN_HANDLER=EOU; honour PSST handling.
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'PSST'
+  }
+  const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
+  assert.ok(handler instanceof PsstTurnHandler)
+})
+
+test('createTurnHandler returns PsstTurnHandler when TURN_HANDLER is PSST', () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'PSST',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'PSST'
+  }
+  const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
+  assert.ok(handler instanceof PsstTurnHandler)
+})
+
+test('createTurnHandler returns PsstTurnHandler for JOIN', () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'JOIN'
+  }
+  const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
+  assert.ok(handler instanceof PsstTurnHandler)
+})
+
+test('NamoTurnHandler.init fails hard (no PSST fallback) on model error', async () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'EOU',
+    [Capabilities.VOIP_NAMO_MODEL_PATH]: '/nonexistent/namo-model'
+  }
+  const events = []
+  const ctx = {
+    ...baseCtx(caps),
+    _info: (event, data) => { events.push({ event, data }) }
+  }
+  const handler = new NamoTurnHandler(ctx)
+  await assert.rejects(
+    () => handler.init(),
+    (err) => {
+      assert.match(err.message, /EOU\/Namo turn detection failed \(initialization\)/)
+      return true
+    }
+  )
+  assert.equal(handler.namoEnabled, false)
+  const failEvt = events.find(e => e.event === 'namo_model_error')
+  assert.ok(failEvt)
+  assert.equal(failEvt.data.action, 'fail')
+})
+
+test('NamoTurnHandler inference error queues bot error without PSST fallback', () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: 'EOU'
+  }
+  const queued = []
+  const events = []
+  const ctx = {
+    ...baseCtx(caps),
+    _info: (event, data) => { events.push({ event, data }) },
+    queueBotError: (err) => { queued.push(err) }
+  }
+  const handler = new NamoTurnHandler(ctx)
+  handler._onInferenceError(new Error('onnx blew up'))
+  assert.equal(handler.namoEnabled, false)
+  assert.equal(queued.length, 1)
+  assert.match(queued[0].message, /EOU\/Namo turn detection failed \(inference\)/)
+  const failEvt = events.find(e => e.event === 'namo_model_error')
+  assert.equal(failEvt.data.action, 'fail')
 })
 
 test('pcm16ToFloat32 scales samples', () => {
