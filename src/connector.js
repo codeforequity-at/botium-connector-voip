@@ -26,7 +26,8 @@ const {
 const {
   HANDLING_EOU,
   isEouHandling,
-  isBufferedSttHandling
+  isBufferedSttHandling,
+  normalizeHandling
 } = require('./stt-message-handling')
 const {
   appendFullRecordingChunk,
@@ -335,6 +336,14 @@ class BotiumConnectorVoip {
     const userCaps = this.caps || {}
     this.caps = Object.assign({}, Defaults, userCaps)
     applyOtsLatencyProfile(this.caps, userCaps, Capabilities, Defaults)
+    // Keep handler selection and connector PSST/EOU branches on the same mode.
+    const normalizedHandling = normalizeHandling(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
+    if (normalizedHandling) {
+      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = normalizedHandling
+    }
+    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = normalizeHandling(
+      this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU
+    )
     debug(this.caps.VOIP_STT_MESSAGE_HANDLING)
 
     const log = (event, data) => _info(event, { sessionId: this.sessionId || null, ...data })

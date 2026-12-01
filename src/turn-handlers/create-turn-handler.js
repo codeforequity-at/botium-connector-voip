@@ -1,17 +1,17 @@
 const { NamoTurnHandler } = require('./namo-turn-handler')
 const { PsstTurnHandler } = require('./psst-turn-handler')
-const { HANDLING_EOU } = require('../stt-message-handling')
+const { HANDLING_EOU, normalizeHandling } = require('../stt-message-handling')
 
 /**
  * Select turn handler from caps.
- * - PSST / JOIN / CONCAT (message handling or turn handler) → silence-timer PsstTurnHandler
- * - EOU (default) → NamoTurnHandler; Namo failures raise errors (no PSST fallback)
+ * - PSST / JOIN / CONCAT → silence-timer PsstTurnHandler
+ * - ORIGINAL / SPLIT / EXPAND → PsstTurnHandler (idle; no Namo load)
+ * - EOU → NamoTurnHandler; Namo failures raise errors (no PSST fallback)
  */
 const createTurnHandler = (caps, Capabilities, ctx) => {
-  const turnKey = String((caps && caps[Capabilities.VOIP_STT_TURN_HANDLER]) || HANDLING_EOU).toUpperCase()
-  const handlingKey = String((caps && caps[Capabilities.VOIP_STT_MESSAGE_HANDLING]) || '').toUpperCase()
+  const turnKey = normalizeHandling((caps && caps[Capabilities.VOIP_STT_TURN_HANDLER]) || HANDLING_EOU)
+  const handlingKey = normalizeHandling(caps && caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
 
-  // UI historically sets TURN_HANDLER=EOU always; honour MESSAGE_HANDLING=PSST/JOIN.
   const usePsst = turnKey === 'PSST' ||
     handlingKey === 'PSST' ||
     handlingKey === 'JOIN' ||
@@ -26,6 +26,11 @@ const createTurnHandler = (caps, Capabilities, ctx) => {
         to: 'PSST'
       })
     }
+    return new PsstTurnHandler(ctx)
+  }
+
+  // Immediate-output modes never use the semantic gate — skip Namo entirely.
+  if (handlingKey === 'ORIGINAL' || handlingKey === 'SPLIT' || handlingKey === 'EXPAND') {
     return new PsstTurnHandler(ctx)
   }
 

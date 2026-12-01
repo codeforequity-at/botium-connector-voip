@@ -64,7 +64,7 @@ class NamoTurnHandler {
     const { _info, sessionId } = this.ctx
     this.namoEnabled = false
     this._failed = true
-    this.gate.reset()
+    this.gate.failClosed()
     const detail = (err && err.message) || String(err || 'unknown error')
     const message = `EOU/Namo turn detection failed (${phase}): ${detail}`
     _info('namo_model_error', {

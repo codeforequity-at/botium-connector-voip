@@ -75,6 +75,26 @@ test('createTurnHandler returns PsstTurnHandler for JOIN', () => {
   assert.ok(handler instanceof PsstTurnHandler)
 })
 
+test('createTurnHandler skips Namo for ORIGINAL / SPLIT', () => {
+  for (const handling of ['ORIGINAL', 'SPLIT', 'EXPAND', ' original ']) {
+    const caps = {
+      [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+      [Capabilities.VOIP_STT_MESSAGE_HANDLING]: handling
+    }
+    const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
+    assert.ok(handler instanceof PsstTurnHandler, `expected Psst for ${handling}`)
+  }
+})
+
+test('createTurnHandler accepts lowercase / padded PSST', () => {
+  const caps = {
+    [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
+    [Capabilities.VOIP_STT_MESSAGE_HANDLING]: ' psst '
+  }
+  const handler = createTurnHandler(caps, Capabilities, baseCtx(caps))
+  assert.ok(handler instanceof PsstTurnHandler)
+})
+
 test('NamoTurnHandler.init fails hard (no PSST fallback) on model error', async () => {
   const caps = {
     [Capabilities.VOIP_STT_TURN_HANDLER]: 'EOU',
