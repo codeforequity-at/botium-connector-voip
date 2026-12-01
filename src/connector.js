@@ -672,10 +672,10 @@ class BotiumConnectorVoip {
       realFlush: flushBufferedBotMsgsImmediate,
       onNamoFailed: () => {
         // Stale predict rejections from a prior Start must not poison this session.
+        // Still latch during Stop (same generation) so flushPendingBotMsgs cannot
+        // emit the uncommitted buffer after forceFlush no-ops.
         if (connector._sessionGeneration !== sessionGeneration) return
-        if (connector.stopCalled) return
         connector._namoTurnFailed = true
-        // Drop uncommitted text so Stop / disconnect / recovery cannot emit it.
         connector.botMsgs = []
         connector.lastPartialBotMsg = null
       },
