@@ -172,6 +172,40 @@ test('Stop() after a worker error frame ends on websocket close without a record
   assert.ok(Date.now() - started < 1000)
 })
 
+test('a remote hangup is reported as ended by the remote side on the next user turn', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  h.ws.drop(1000)
+  await wait(10)
+  assert.equal(h.messages.length, 0)
+  await assert.rejects(h.connector.UserSays({ buttons: [{ payload: '1' }] }), /^Error: Call ended by the remote side \(bot, contact centre or carrier\) after 42s/)
+})
+
+test('a remote hangup on a still-open websocket does not send into the dead call', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  await assert.rejects(h.connector.UserSays({ buttons: [{ payload: '1' }] }), /Call ended by the remote side/)
+  assert.ok(!h.ws.sent.includes('sendDtmf'))
+})
+
+test('the recording records who ended the call', async t => {
+  const remote = await createConnector(t)
+  const remoteAttachments = []
+  remote.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => remoteAttachments.push(a))
+  remote.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  remote.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) })
+  assert.equal(remoteAttachments[0].sessionContext.callEnd.endedBy, 'remote')
+  assert.equal(remoteAttachments[0].sessionContext.callEnd.connectDurationSec, 42)
+
+  const platform = await createConnector(t)
+  const platformAttachments = []
+  platform.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => platformAttachments.push(a))
+  const stopping = platform.connector.Stop()
+  setImmediate(() => platform.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }))
+  await stopping
+  assert.equal(platformAttachments[0].sessionContext.callEnd.endedBy, 'test_platform')
+})
+
 test('websocket close after a remote hangup without a recording is not an error', async t => {
   const h = await createConnector(t)
   h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 3 })
