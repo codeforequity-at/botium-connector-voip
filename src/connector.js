@@ -54,6 +54,15 @@ const _info = (event, data) => {
   console.info(formatConnectorInfoLine(event, data))
 }
 
+// Botium Box classifies VoIP errors containing "call ended" as a peer hangup
+// (disconnectReason 'bot_hangup'), so keep that phrase in the remote message.
+const describeCallEnd = (callEnd) => {
+  const after = _.isFinite(callEnd.connectDurationSec) ? ` after ${callEnd.connectDurationSec}s` : ''
+  return callEnd.endedBy === 'remote'
+    ? `Call ended by the remote side (bot, contact centre or carrier)${after} - the test did not hang up`
+    : `Call ended by the test platform${after}`
+}
+
 /** DTMF for RTP/PJSIP: 0–9, *, #, A–D. Strips spaces and other separators so the worker gets one compact string. */
 const sanitizeDtmfDigits = (raw) => {
   if (raw == null) return ''
@@ -459,6 +468,7 @@ class BotiumConnectorVoip {
     this.workerDone = false
     this.connected = false
     this.callDisconnected = false
+    this.callEnd = null
     this.sipCallId = null
     this.convoStep = null
     this._lastBotSaysQueuedAt = null
@@ -1206,7 +1216,8 @@ class BotiumConnectorVoip {
                 testSessionId: this.caps.VOIP_TEST_SESSION_ID || null,
                 testSessionJobId: this.caps.VOIP_TEST_SESSION_JOB_ID || null,
                 voipSessionId: this.sessionId || null,
-                recordingId: this.recordingId
+                recordingId: this.recordingId,
+                callEnd: this.callEnd ? { ...this.callEnd, description: describeCallEnd(this.callEnd) } : null
               }
             })
             this.fullRecordAttachmentEmitted = true
@@ -1300,6 +1311,16 @@ class BotiumConnectorVoip {
               connectDurationSec: parsedData.connectDuration || null,
               sttPartialCount: this.sttPartialCount
             })
+            // Post-Stop callinfo frames are dropped above, so reaching this
+            // point means the connector never asked the worker to hang up.
+            if (!this.callEnd && this.connected) {
+              this.callEnd = {
+                endedBy: 'remote',
+                connectDurationSec: _.isFinite(parsedData.connectDuration) ? parsedData.connectDuration : null,
+                totalDurationSec: _.isFinite(parsedData.totalDuration) ? parsedData.totalDuration : null
+              }
+              _info('call_ended', { sessionId: this.sessionId, ...this.callEnd, description: describeCallEnd(this.callEnd) })
+            }
             flushPendingBotMsgs('callinfo_disconnected')
             // Some workers may disconnect without sending fullRecordEnd.
             // If we already buffered full-record chunks, emit them now.
@@ -1798,6 +1819,7 @@ class BotiumConnectorVoip {
         this.end = false
         this.workerDone = false
         this.callDisconnected = false
+        this.callEnd = null
         setTimeout(() => {
           establishCall().catch(err => reject(new Error('Error: ' + err)))
         }, this.caps[Capabilities.VOIP_CALL_SETUP_RETRY_487_TIMEOUT])
@@ -2664,10 +2686,13 @@ class BotiumConnectorVoip {
   }
 
   _voipWsCanSend () {
-    return !this.stopCalled && this.ws && this.ws.readyState === WebSocket.OPEN
+    return !this.stopCalled && !this.callDisconnected && this.ws && this.ws.readyState === WebSocket.OPEN
   }
 
   _sendUserSaysWs (request) {
+    if (this.callEnd && this.callEnd.endedBy === 'remote') {
+      throw new Error(describeCallEnd(this.callEnd))
+    }
     if (!this._voipWsCanSend()) {
       throw new Error('VoIP session stopped')
     }
@@ -2677,6 +2702,10 @@ class BotiumConnectorVoip {
   async Stop () {
     debug(`${this.sessionId} - Stop called`)
     this.stopCalled = true
+    if (!this.callEnd && this.connected && !this.callDisconnected) {
+      this.callEnd = { endedBy: 'test_platform', connectDurationSec: null, totalDurationSec: null }
+      _info('call_ended', { sessionId: this.sessionId, ...this.callEnd, description: describeCallEnd(this.callEnd) })
+    }
     if (this.turnHandler) {
       this.turnHandler.clearTimer('stop')
       this.turnHandler.reset()
