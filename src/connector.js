@@ -171,6 +171,9 @@ const Capabilities = {
   VOIP_NAMO_REOPEN_MS: 'VOIP_NAMO_REOPEN_MS',
   VOIP_NAMO_REOPEN_FAST_MS: 'VOIP_NAMO_REOPEN_FAST_MS',
   VOIP_NAMO_REOPEN_FAST_EOU: 'VOIP_NAMO_REOPEN_FAST_EOU',
+  VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE: 'VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE',
+  VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR: 'VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR',
+  VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES: 'VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES',
   VOIP_NAMO_QUESTION_MIN_CHARS: 'VOIP_NAMO_QUESTION_MIN_CHARS',
   VOIP_NAMO_MIN_SEGMENT_CHARS: 'VOIP_NAMO_MIN_SEGMENT_CHARS',
   VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS: 'VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS',
@@ -185,20 +188,25 @@ const Capabilities = {
   VOIP_NAMO_MODEL_REVISION: 'VOIP_NAMO_MODEL_REVISION',
   VOIP_NAMO_MODEL_PATH: 'VOIP_NAMO_MODEL_PATH',
   VOIP_NAMO_CACHE_DIR: 'VOIP_NAMO_CACHE_DIR',
+  VOIP_SMART_TURN_ENABLE: 'VOIP_SMART_TURN_ENABLE',
+  VOIP_SMART_TURN_THRESHOLD: 'VOIP_SMART_TURN_THRESHOLD',
+  VOIP_SMART_TURN_MODEL_ID: 'VOIP_SMART_TURN_MODEL_ID',
+  VOIP_SMART_TURN_MODEL_REVISION: 'VOIP_SMART_TURN_MODEL_REVISION',
+  VOIP_SMART_TURN_MODEL_FILENAME: 'VOIP_SMART_TURN_MODEL_FILENAME',
+  VOIP_SMART_TURN_MODEL_PATH: 'VOIP_SMART_TURN_MODEL_PATH',
+  VOIP_SMART_TURN_CACHE_DIR: 'VOIP_SMART_TURN_CACHE_DIR',
+  VOIP_SMART_TURN_MIN_AUDIO_MS: 'VOIP_SMART_TURN_MIN_AUDIO_MS',
   VOIP_NAMO_FALLBACK_HANDLING: 'VOIP_NAMO_FALLBACK_HANDLING',
   VOIP_HALF_DUPLEX_ENABLE: 'VOIP_HALF_DUPLEX_ENABLE',
   VOIP_OUTBOUND_GATE_QUIET_MS: 'VOIP_OUTBOUND_GATE_QUIET_MS',
   VOIP_OUTBOUND_GATE_MAX_WAIT_MS: 'VOIP_OUTBOUND_GATE_MAX_WAIT_MS',
   VOIP_OUTBOUND_GATE_STT_PARTIAL_MS: 'VOIP_OUTBOUND_GATE_STT_PARTIAL_MS',
+  VOIP_DTMF_GATE_QUIET_MS: 'VOIP_DTMF_GATE_QUIET_MS',
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 'VOIP_DTMF_GATE_MAX_WAIT_MS',
   VOIP_CED_ENABLE: 'VOIP_CED_ENABLE',
   VOIP_CED_TINY_MODEL_PATH: 'VOIP_CED_TINY_MODEL_PATH',
   VOIP_CED_SPEECH_PROB_MIN: 'VOIP_CED_SPEECH_PROB_MIN',
   VOIP_CED_MUSIC_PROB_MIN: 'VOIP_CED_MUSIC_PROB_MIN',
-  VOIP_IVR_DEFER_DELIVERY_ENABLE: 'VOIP_IVR_DEFER_DELIVERY_ENABLE',
-  VOIP_IVR_DELIVERY_QUIET_MS: 'VOIP_IVR_DELIVERY_QUIET_MS',
-  VOIP_IVR_JOIN_TIMEOUT_MS: 'VOIP_IVR_JOIN_TIMEOUT_MS',
-  VOIP_IVR_MAX_JOIN_CHUNKS: 'VOIP_IVR_MAX_JOIN_CHUNKS',
-  VOIP_IVR_DELIVERY_MAX_WAIT_MS: 'VOIP_IVR_DELIVERY_MAX_WAIT_MS',
   VOIP_REPLY_BUDGET_MS: 'VOIP_REPLY_BUDGET_MS',
   VOIP_REPLY_COACH_RESERVE_MS: 'VOIP_REPLY_COACH_RESERVE_MS',
   VOIP_REPLY_WIRE_RESERVE_MS: 'VOIP_REPLY_WIRE_RESERVE_MS',
@@ -255,6 +263,9 @@ const Defaults = {
   VOIP_NAMO_REOPEN_MS: 800,
   VOIP_NAMO_REOPEN_FAST_MS: 250,
   VOIP_NAMO_REOPEN_FAST_EOU: 0.99,
+  VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE: true,
+  VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR: 0.75,
+  VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES: 2,
   VOIP_NAMO_QUESTION_MIN_CHARS: 28,
   VOIP_NAMO_MIN_SEGMENT_CHARS: 12,
   VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS: 1500,
@@ -269,14 +280,11 @@ const Defaults = {
   VOIP_OUTBOUND_GATE_QUIET_MS: 430,
   VOIP_OUTBOUND_GATE_MAX_WAIT_MS: 5000,
   VOIP_OUTBOUND_GATE_STT_PARTIAL_MS: 1500,
+  VOIP_DTMF_GATE_QUIET_MS: 6000,
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 30000,
   VOIP_CED_ENABLE: true,
   VOIP_CED_SPEECH_PROB_MIN: 0.35,
   VOIP_CED_MUSIC_PROB_MIN: 0.45,
-  VOIP_IVR_DEFER_DELIVERY_ENABLE: true,
-  VOIP_IVR_DELIVERY_QUIET_MS: 400,
-  VOIP_IVR_JOIN_TIMEOUT_MS: 1500,
-  VOIP_IVR_MAX_JOIN_CHUNKS: 4,
-  VOIP_IVR_DELIVERY_MAX_WAIT_MS: 2500,
   VOIP_REPLY_BUDGET_MS: 0,
   VOIP_REPLY_COACH_RESERVE_MS: 2500,
   VOIP_REPLY_WIRE_RESERVE_MS: 800,
@@ -335,6 +343,7 @@ class BotiumConnectorVoip {
     this._lastBotSaysText = null
     this._replyTrace = null
     this._activeUserSaysVoipAgent = null
+    this._userSaysInFlight = false
     this._speculativeTurnToken = 0
     this._sessionGeneration = 0
     this._convoStepListener = null
@@ -534,7 +543,11 @@ class BotiumConnectorVoip {
           debug(`${this.sessionId} - sendBotMsg: saving turn start error: ${err && err.message}`)
         }
       }
-      setTimeout(() => this.queueBotSays(botMsg), 0)
+      if (this._userSaysInFlight) {
+        this.queueBotSays(botMsg)
+      } else {
+        setTimeout(() => this.queueBotSays(botMsg), 0)
+      }
     }
 
     const joinBotMsg = (botMsgs, joinLastPrevMsg) => {
@@ -631,11 +644,16 @@ class BotiumConnectorVoip {
       sessionId: connector.sessionId,
       _info
     })
-    connector._ivrDelivery = { cancelPending: () => {} }
     const flushBufferedBotMsgs = flushBufferedBotMsgsImmediate
 
     const commitNamoFlush = (botMsg) => {
       if (!connector.botMsgs || connector.botMsgs.length === 0) return
+      connector._botCommitGeneration = (connector._botCommitGeneration || 0) + 1
+      if (connector.eventEmitter) {
+        connector.eventEmitter.emit('ivr.turn.committed', {
+          generation: connector._botCommitGeneration
+        })
+      }
       sendBotMsg(botMsg)
       connector.firstMsg = false
       connector.joinLastPrevMsg = connector.botMsgs[connector.botMsgs.length - 1]
@@ -1347,10 +1365,18 @@ class BotiumConnectorVoip {
             // ("Disconnected because of error - Reason: 487 Request Terminated")
             // and does not set a dedicated `code` field, so detect 487 from both.
             const is487 = parsedData.code === 487 || parsedData.code === '487' || /\b487\b/.test(errMsg) || /request terminated/i.test(errMsg)
-            // A transient '487 Request Terminated' that arrives before the call
-            // connects: retry the whole call setup instead of failing the test.
-            if (is487 && !this.connected && setup487Retries < max487Retries) {
-              _info('ws_error_msg', { sessionId: this.sessionId, message: parsedData.message || null, code: parsedData.code || null, retrying487: true })
+            const is415 = parsedData.code === 415 || parsedData.code === '415' || /\b415\b/.test(errMsg) || /unsupported media type/i.test(errMsg)
+            const isPreConnectSetupSipError = is487 || is415
+            // Transient SIP errors before media connects (487, intermittent 415 from
+            // SBC/worker): retry the whole call setup instead of failing the test.
+            if (isPreConnectSetupSipError && !this.connected && setup487Retries < max487Retries) {
+              _info('ws_error_msg', {
+                sessionId: this.sessionId,
+                message: parsedData.message || null,
+                code: parsedData.code || null,
+                retryingCallSetup: true,
+                sipCode: is415 ? 415 : is487 ? 487 : null
+              })
               retryCallSetup487(errMsg)
               return
             }
@@ -1750,9 +1776,6 @@ class BotiumConnectorVoip {
                 if (Number.isFinite(speechEndAt)) {
                   this._turnSpeechEndAtMs = speechEndAt
                 }
-                if (this._ivrDelivery && this._ivrDelivery.cancelPending) {
-                  this._ivrDelivery.cancelPending()
-                }
                 if (connector.turnHandler && connector.turnHandler.shouldSuppressSttFinal &&
                   connector.turnHandler.shouldSuppressSttFinal(normalizedMsgText)) {
                   return
@@ -1850,6 +1873,8 @@ class BotiumConnectorVoip {
 
   async UserSays (msg) {
     debug('UserSays called')
+    this._userSaysInFlight = true
+    const userSaysStartedAt = Date.now()
     const hasText = !!(msg && msg.messageText)
     const hasVoiceMedia = !!(msg && msg.media && msg.media.length > 0 && msg.media[0].buffer)
     const hasDtmf = !!(msg && msg.buttons && msg.buttons.length > 0)
@@ -1869,6 +1894,9 @@ class BotiumConnectorVoip {
       messageLength: hasText && msg.messageText ? msg.messageText.length : undefined,
       mediaSize: hasVoiceMedia && msg.media[0] && Buffer.isBuffer(msg.media[0].buffer) ? msg.media[0].buffer.length : undefined
     })
+    if (!Number.isFinite(msg._botCommitSnap)) {
+      msg._botCommitSnap = this._botCommitGeneration || 0
+    }
     this._captureUserSaysStart(msgPreview)
     if ((hasDtmf || dtmfMatch) && this.turnHandler && this.turnHandler.noteAgentDtmf) {
       this.turnHandler.noteAgentDtmf()
@@ -1895,12 +1923,28 @@ class BotiumConnectorVoip {
     if (!msg.attachments) {
       msg.attachments = []
     }
-    return new Promise((resolve, reject) => {
-      setTimeout(async () => {
-        try {
+    try {
+      return await new Promise((resolve, reject) => {
+        setTimeout(async () => {
+          try {
           let duration = 0
           const skipTtsForMixedInput = hasVoiceMedia
           debug(`UserSays routing: hasText=${hasText} hasVoiceMedia=${hasVoiceMedia} skipTtsForMixedInput=${skipTtsForMixedInput}`)
+
+          const isDtmfWire = hasDtmf || dtmfMatch
+          const isPureDtmfPayload = isDtmfWire && !hasVoiceMedia && (
+            !hasText || /^\s*<DTMF\b[^>]*>[\s\S]*<\/DTMF>\s*$/i.test(String(msg.messageText || '').trim())
+          )
+          const willSendTtsOrMedia = !isPureDtmfPayload && (
+            hasVoiceMedia ||
+            (hasText && !skipTtsForMixedInput && (this.axiosTtsParams || hasVoiceMedia))
+          )
+          const partialWindowMs = parseInt(this.caps[Capabilities.VOIP_OUTBOUND_GATE_STT_PARTIAL_MS], 10)
+          const partialMs = _.isFinite(partialWindowMs) && partialWindowMs > 0 ? partialWindowMs : 1500
+          const hasRecentSttPartial = () => {
+            const t = this._lastSttPartialAt
+            return _.isFinite(t) && (Date.now() - t) < partialMs
+          }
 
           const awaitOutboundGate = async () => {
             if (!this._isHalfDuplexEnabled() || !this.inboundLane) return null
@@ -1915,18 +1959,13 @@ class BotiumConnectorVoip {
                 softMaxWaitMs = wireCap
               }
             }
-            const partialWindowMs = parseInt(this.caps[Capabilities.VOIP_OUTBOUND_GATE_STT_PARTIAL_MS], 10)
-            const partialMs = _.isFinite(partialWindowMs) && partialWindowMs > 0 ? partialWindowMs : 1500
             const gate = await waitForOutboundAllowed({
               inboundLane: this.inboundLane,
               sceneClassifier: this.sceneClassifier,
               quietMs: _.isFinite(quietMs) && quietMs > 0 ? quietMs : 430,
               softMaxWaitMs: _.isFinite(softMaxWaitMs) && softMaxWaitMs > 0 ? softMaxWaitMs : 5000,
               hardMaxWaitMs: _.isFinite(hardMaxWaitMs) && hardMaxWaitMs > 0 ? hardMaxWaitMs : 5000,
-              hasRecentSttPartial: () => {
-                const t = this._lastSttPartialAt
-                return _.isFinite(t) && (Date.now() - t) < partialMs
-              }
+              hasRecentSttPartial
             })
             if (gate.reason === 'max_wait' && gate.sttOrSpeechActive) {
               _info('outbound_gate_forced', { sessionId: this.sessionId, ...gate })
@@ -1934,10 +1973,100 @@ class BotiumConnectorVoip {
             _info('outbound_gate', { sessionId: this.sessionId, ...gate })
             return gate
           }
-          const willSendWire = hasDtmf || dtmfMatch || hasVoiceMedia ||
-            (hasText && !skipTtsForMixedInput && (this.axiosTtsParams || hasVoiceMedia))
-          if (willSendWire) {
+
+          const awaitDtmfOutboundGate = async () => {
+            if (!this._isHalfDuplexEnabled()) {
+              return { allowed: true, reason: 'half_duplex_off', waitedMs: 0 }
+            }
+            if (!this.inboundLane) {
+              return { allowed: true, reason: 'no_lane', waitedMs: 0 }
+            }
+            if (this.inboundLane.loadError || !this.inboundLane.ready) {
+              return {
+                allowed: false,
+                reason: 'vad_unavailable',
+                waitedMs: 0,
+                sttOrSpeechActive: false,
+                quietMs: 0
+              }
+            }
+            const quietMs = parseInt(this.caps[Capabilities.VOIP_DTMF_GATE_QUIET_MS], 10)
+            const hardMaxWaitMs = parseInt(this.caps[Capabilities.VOIP_DTMF_GATE_MAX_WAIT_MS], 10)
+            const dtmfQuiet = _.isFinite(quietMs) && quietMs > 0 ? quietMs : 6000
+            const dtmfHard = _.isFinite(hardMaxWaitMs) && hardMaxWaitMs > 0 ? hardMaxWaitMs : 30000
+            const gate = await waitForOutboundAllowed({
+              inboundLane: this.inboundLane,
+              sceneClassifier: this.sceneClassifier,
+              quietMs: dtmfQuiet,
+              softMaxWaitMs: dtmfHard,
+              hardMaxWaitMs: dtmfHard,
+              refuseWhenBlocked: true,
+              hasRecentSttPartial
+            })
+            if (gate.allowed && gate.reason === 'inbound_quiet') {
+              gate.quietMs = this.inboundLane.msSinceSpeechSilent()
+            }
+            _info('outbound_gate_dtmf', { sessionId: this.sessionId, ...gate })
+            return gate
+          }
+
+          let dtmfGateResult = null
+          if (willSendTtsOrMedia) {
             await awaitOutboundGate()
+          }
+          if (isDtmfWire) {
+            dtmfGateResult = await awaitDtmfOutboundGate()
+          }
+
+          // Last-moment freshness check, generic across wire kinds and IVRs. The gates above can
+          // hold the reply for seconds; any bot turn committed meanwhile makes the reply stale
+          // (it answered an earlier, possibly partial prompt). The caller supplies msg.preWireCheck;
+          // when it reports stale, nothing goes on the wire and UserSays rejects so the caller can
+          // regenerate against the merged bot text.
+          const botCommitStale =
+            Number.isFinite(msg._botCommitSnap) &&
+            (this._botCommitGeneration || 0) > msg._botCommitSnap
+          let stale = null
+          if (msg && typeof msg.preWireCheck === 'function') {
+            try {
+              const verdict = await msg.preWireCheck({
+                waitedMs: Date.now() - userSaysStartedAt,
+                botCommitStale
+              })
+              if (verdict && verdict.stale) stale = verdict
+            } catch (checkErr) {
+              if (checkErr && checkErr.bargeInDiscarded) {
+                stale = { stale: true, error: checkErr }
+              } else {
+                debug(`preWireCheck failed, sending reply: ${checkErr.message || checkErr}`)
+              }
+            }
+          }
+          if (!stale && botCommitStale) {
+            stale = {
+              stale: true,
+              error: new Error('Reply discarded before wire: newer bot turn committed during outbound gate')
+            }
+            stale.error.bargeInDiscarded = true
+            stale.error.receiptStale = true
+          }
+          if (stale) {
+            _info('reply_stale_before_wire', {
+              sessionId: this.sessionId,
+              inputType,
+              waitedMs: Date.now() - userSaysStartedAt,
+              botCommitSnap: msg._botCommitSnap,
+              botCommitGeneration: this._botCommitGeneration || 0
+            })
+            // This UserSays never reached the wire: give back its turn-audio slot so the
+            // next real reply keeps aligned with the server's me-step indices.
+            if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+            return reject(stale.error || new Error('Reply discarded before wire: newer bot speech arrived'))
+          }
+
+          const suppressDtmfSend = () => {
+            if (!dtmfGateResult || dtmfGateResult.allowed !== false) return false
+            return true
           }
 
           // Stamp `msg.voipAgent` at the moment bytes leave the WebSocket so
@@ -1975,6 +2104,25 @@ class BotiumConnectorVoip {
             // single "Audio send" bucket on the UI.
             this._finalizeWallPipeline(msg.voipAgent)
           }
+          const recordDtmfSuppressed = (digits) => {
+            const payload = {
+              sessionId: this.sessionId,
+              reason: dtmfGateResult.reason,
+              waitedMs: dtmfGateResult.waitedMs,
+              sttOrSpeechActive: dtmfGateResult.sttOrSpeechActive,
+              quietMs: dtmfGateResult.quietMs,
+              digits
+            }
+            _info('dtmf_suppressed', payload)
+            stampAgentWire('dtmf', 0, {
+              suppressedDtmf: true,
+              suppressionReason: dtmfGateResult.reason,
+              digitCount: digits ? digits.length : 0,
+              dtmfDigits: digits
+            })
+            this._recordPendingTurnAudio(msg.voipAgent, 0, meTurnIndex)
+            resolve()
+          }
           // Twilio default: 100 ms tone + 100 ms gap per digit. Drives agent-bar width only.
           const DTMF_AGENT_BAR_MS_PER_DIGIT = DTMF_MS_PER_DIGIT
 
@@ -1983,6 +2131,9 @@ class BotiumConnectorVoip {
             if (!digits) {
               debug('sendDtmf skipped: no valid DTMF digits after sanitizing button payload')
               return resolve()
+            }
+            if (suppressDtmfSend()) {
+              return recordDtmfSuppressed(digits)
             }
             debug(`Sending DTMF digits: ${digits}`)
             const request = JSON.stringify({
@@ -2003,6 +2154,9 @@ class BotiumConnectorVoip {
               if (!digits) {
                 debug(`sendDtmf skipped: no valid DTMF digits after sanitizing <DTMF> content (raw length=${String(rawDigits).length})`)
                 return resolve()
+              }
+              if (suppressDtmfSend()) {
+                return recordDtmfSuppressed(digits)
               }
               if (digits !== String(rawDigits).replace(/\s/g, '')) {
                 debug(`Sending DTMF from messageText (sanitized): "${rawDigits}" -> "${digits}"`)
@@ -2127,11 +2281,14 @@ class BotiumConnectorVoip {
           // agentPlaybackStarted handler once playback is audible on the recording.
           this._recordPendingTurnAudio(msg.voipAgent, requestedDurationMs, meTurnIndex)
           resolve()
-        } catch (err) {
-          reject(err)
-        }
-      }, 0)
-    })
+          } catch (err) {
+            reject(err)
+          }
+        }, 0)
+      })
+    } finally {
+      this._userSaysInFlight = false
+    }
   }
 
   _recordingSecNow () {
@@ -2563,6 +2720,16 @@ class BotiumConnectorVoip {
         (this._replyTrace.recordingAtQueueSec - speechEndSec) * 1000
       )
     }
+  }
+
+  getBotCommitGeneration () {
+    return this._botCommitGeneration || 0
+  }
+
+  hasBotTurnCommittedSince (snap) {
+    const baseline = Number(snap)
+    if (!Number.isFinite(baseline)) return false
+    return this.getBotCommitGeneration() > baseline
   }
 
   _captureUserSaysStart (msgPreview) {

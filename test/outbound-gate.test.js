@@ -50,6 +50,36 @@ test('waitForOutboundAllowed holds past soft cap while STT partials are active',
   assert.ok(gate.waitedMs >= 180)
 })
 
+test('waitForOutboundAllowed with refuseWhenBlocked returns blocked_at_deadline', async () => {
+  const gate = await waitForOutboundAllowed({
+    inboundLane: speechLane(),
+    quietMs: 50,
+    softMaxWaitMs: 60,
+    hardMaxWaitMs: 120,
+    hasRecentSttPartial: () => false,
+    pollMs: 15,
+    refuseWhenBlocked: true
+  })
+  assert.equal(gate.allowed, false)
+  assert.equal(gate.reason, 'blocked_at_deadline')
+  assert.equal(gate.sttOrSpeechActive, true)
+})
+
+test('waitForOutboundAllowed honors explicit zero budget', async () => {
+  const start = Date.now()
+  const gate = await waitForOutboundAllowed({
+    inboundLane: speechLane(),
+    quietMs: 50,
+    softMaxWaitMs: 0,
+    hardMaxWaitMs: 0,
+    hasRecentSttPartial: () => false,
+    pollMs: 10
+  })
+  assert.ok(Date.now() - start < 80)
+  assert.equal(gate.reason, 'max_wait')
+  assert.ok(gate.waitedMs < 80)
+})
+
 test('waitForOutboundAllowed holds while TEN VAD reports speech active until hard cap', async () => {
   const gate = await waitForOutboundAllowed({
     inboundLane: speechLane(),
