@@ -1,4 +1,10 @@
 const { NamoDetector, DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION } = require('../namo-detector')
+const {
+  SmartTurnDetector,
+  DEFAULT_MODEL_ID: SMART_TURN_MODEL_ID,
+  DEFAULT_MODEL_REVISION: SMART_TURN_MODEL_REVISION,
+  DEFAULT_MODEL_FILENAME: SMART_TURN_MODEL_FILENAME
+} = require('../smart-turn-detector')
 const { NamoTurnGate } = require('./namo-turn-gate')
 
 class NamoTurnHandler {
@@ -14,6 +20,19 @@ class NamoTurnHandler {
       cacheDir: ctx.caps[ctx.Capabilities.VOIP_NAMO_CACHE_DIR] || process.env.BOTIUM_NAMO_CACHE_DIR,
       log: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data })
     })
+    const smartTurnOff = ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_ENABLE] === false ||
+      ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_ENABLE] === 'false'
+    this.smartTurnDetector = smartTurnOff
+      ? null
+      : new SmartTurnDetector({
+        modelId: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_ID] || SMART_TURN_MODEL_ID,
+        revision: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_REVISION] || SMART_TURN_MODEL_REVISION,
+        modelFilename: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_FILENAME] || SMART_TURN_MODEL_FILENAME,
+        modelPath: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_PATH] || null,
+        cacheDir: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_CACHE_DIR] || process.env.BOTIUM_SMART_TURN_CACHE_DIR,
+        minAudioMs: Number(ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MIN_AUDIO_MS]) || 200,
+        log: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data })
+      })
     this.gate = new NamoTurnGate({
       caps: ctx.caps,
       Capabilities: ctx.Capabilities,
@@ -30,6 +49,11 @@ class NamoTurnHandler {
       setLastVadSpeechEndAt: (v) => { this._lastVadSpeechEndAt = v },
       getSpeechEndAtMs: () => (ctx.getSpeechEndAtMs ? ctx.getSpeechEndAtMs() : null),
       getReplyConnectorDeadlineAtMs: () => (ctx.getReplyConnectorDeadlineAtMs ? ctx.getReplyConnectorDeadlineAtMs() : null),
+      getSmartTurnAudio: () => {
+        if (!ctx.inboundLane || typeof ctx.inboundLane.getSmartTurnAudioWindow !== 'function') return null
+        return ctx.inboundLane.getSmartTurnAudioWindow()
+      },
+      smartTurnDetector: this.smartTurnDetector,
       eventEmitter: ctx.eventEmitter,
       sessionId: ctx.sessionId,
       _info: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data }),
@@ -46,6 +70,25 @@ class NamoTurnHandler {
     if (!this.namoEnabled) return
     try {
       await this.detector.init()
+      // Do not block SIP/worker setup on Smart Turn model I/O (HF download can take
+      // several seconds). The gate awaits this promise only when a commit needs it.
+      if (this.smartTurnDetector) {
+        this.gate._smartTurnInitPromise = this.smartTurnDetector.init()
+          .catch((err) => {
+            const { _info, sessionId } = this.ctx
+            _info('smart_turn_init_failed', {
+              sessionId,
+              error: err && err.message,
+              action: 'disable_smart_turn'
+            })
+            this.smartTurnDetector = null
+            this.gate.smartTurnDetector = null
+            this.gate.smartTurnEnabled = false
+            return null
+          })
+      } else {
+        this.gate._smartTurnInitPromise = null
+      }
       const { caps, Capabilities, _info, sessionId } = this.ctx
       _info('namo_mode_enabled', {
         sessionId,
@@ -53,6 +96,8 @@ class NamoTurnHandler {
         reopenMs: this.gate.reopenMs,
         maxWaitMs: this.gate.maxWaitMs,
         vadEnabled: this.gate.vadEnabled,
+        smartTurnEnabled: this.gate.smartTurnEnabled,
+        smartTurnThreshold: this.gate.smartTurnThreshold,
         modelId: caps[Capabilities.VOIP_NAMO_MODEL_ID] || DEFAULT_MODEL_ID
       })
     } catch (err) {
