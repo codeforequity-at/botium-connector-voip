@@ -337,10 +337,10 @@ class BotiumConnectorVoip {
     this.caps = Object.assign({}, Defaults, userCaps)
     applyOtsLatencyProfile(this.caps, userCaps, Capabilities, Defaults)
     // Keep handler selection and connector PSST/EOU branches on the same mode.
-    const turnHandlerKey = normalizeHandling(
+    // UI historically wrote TURN_HANDLER=EOU even when MESSAGE_HANDLING=PSST.
+    let turnHandlerKey = normalizeHandling(
       this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU
     )
-    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = turnHandlerKey
     let handlingKey = normalizeHandling(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
     // Explicit PSST turn handler must not leave MESSAGE_HANDLING=EOU (worker STT URL /
     // silence updates would stay on the EOU path while the timer handler is PSST).
@@ -352,6 +352,19 @@ class BotiumConnectorVoip {
       })
       handlingKey = 'PSST'
     }
+    // Selected PSST/JOIN/CONCAT handling must not leave TURN_HANDLER=EOU (callinfo /
+    // OTS logs would still say EOU while the silence-timer handler is active).
+    if ((handlingKey === 'PSST' || handlingKey === 'JOIN' || handlingKey === 'CONCAT') &&
+      turnHandlerKey !== 'PSST') {
+      _info('voip_turn_handler_aligned_to_handling', {
+        sessionId: this.sessionId || null,
+        from: turnHandlerKey,
+        handling: handlingKey,
+        to: 'PSST'
+      })
+      turnHandlerKey = 'PSST'
+    }
+    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = turnHandlerKey
     if (handlingKey) {
       this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = handlingKey
     }
