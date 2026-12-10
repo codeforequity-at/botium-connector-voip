@@ -128,14 +128,91 @@ test('a 487 setup retry does not carry the disconnect over to the retried sessio
   assert.match(h.messages[0].message, /closed unexpectedly/)
 })
 
+test('Stop() after a silence timeout still waits for the full recording', async t => {
+  const h = await createConnector(t, { VOIP_SILENCE_DURATION_TIMEOUT: 40000 })
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  h.ws.frame({ type: 'silence', data: { silence: [[60, 102, 42]] } })
+  assert.equal(h.connector.end, true)
+  const stopping = h.connector.Stop()
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
+test('Stop() after a worker error frame still waits for the full recording', async t => {
+  const h = await createConnector(t)
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  h.ws.frame({ type: 'error', event: 'onError', message: 'Event processing error: boom' })
+  const stopping = h.connector.Stop()
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
+test('a worker error frame after Stop() does not cut off the full recording', async t => {
+  const h = await createConnector(t)
+  const attachments = []
+  h.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => attachments.push(a))
+  const stopping = h.connector.Stop()
+  setImmediate(() => h.ws.frame({ type: 'error', event: 'onError', message: 'Event processing error: boom' }))
+  setTimeout(() => h.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }), 250)
+  await stopping
+  assert.equal(attachments.filter(a => a.name === 'full_record.wav').length, 1)
+})
+
+test('Stop() after a worker error frame ends on websocket close without a recording', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'error', event: 'onError', message: 'Disconnected because of error' })
+  const started = Date.now()
+  const stopping = h.connector.Stop()
+  setImmediate(() => h.ws.drop(1000))
+  await stopping
+  assert.ok(Date.now() - started < 1000)
+})
+
+test('a remote hangup is reported as ended by the remote side on the next user turn', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  h.ws.drop(1000)
+  await wait(10)
+  assert.equal(h.messages.length, 0)
+  await assert.rejects(h.connector.UserSays({ buttons: [{ payload: '1' }] }), /^Error: Call ended by the remote side \(bot, contact centre or carrier\) after 42s/)
+})
+
+test('a remote hangup on a still-open websocket does not send into the dead call', async t => {
+  const h = await createConnector(t)
+  h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  await assert.rejects(h.connector.UserSays({ buttons: [{ payload: '1' }] }), /Call ended by the remote side/)
+  assert.ok(!h.ws.sent.includes('sendDtmf'))
+})
+
+test('the recording records who ended the call', async t => {
+  const remote = await createConnector(t)
+  const remoteAttachments = []
+  remote.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => remoteAttachments.push(a))
+  remote.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 42 })
+  remote.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) })
+  assert.equal(remoteAttachments[0].sessionContext.callEnd.endedBy, 'remote')
+  assert.equal(remoteAttachments[0].sessionContext.callEnd.connectDurationSec, 42)
+
+  const platform = await createConnector(t)
+  const platformAttachments = []
+  platform.connector.eventEmitter.on('MESSAGE_ATTACHMENT', (_c, a) => platformAttachments.push(a))
+  const stopping = platform.connector.Stop()
+  setImmediate(() => platform.ws.frame({ type: 'fullRecord', fullRecord: 'A'.repeat(200) }))
+  await stopping
+  assert.equal(platformAttachments[0].sessionContext.callEnd.endedBy, 'test_platform')
+})
+
 test('websocket close after a remote hangup without a recording is not an error', async t => {
   const h = await createConnector(t)
   h.ws.frame({ type: 'callinfo', status: 'disconnected', connectDuration: 3 })
   h.ws.drop(1000)
   await wait(10)
   assert.equal(h.connector.end, true)
-  assert.equal(h.messages.length, 1)
-  assert.ok(h.messages[0] instanceof Error)
-  assert.equal(h.messages[0].isCallDisconnected, true)
-  assert.equal(h.messages[0].disconnectReason, 'bot_hangup')
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.connector.callEnd.endedBy, 'remote')
+  assert.equal(h.connector.callEnd.connectDurationSec, 3)
 })

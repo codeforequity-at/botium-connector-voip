@@ -1,4 +1,5 @@
 const { TenVadEngine, SAMPLE_RATE, WINDOW_SIZE } = require('../turn-handlers/ten-vad-engine')
+const DEFAULT_INBOUND_RING_SAMPLES = SAMPLE_RATE * 8
 const { pcm16ToFloat32 } = require('../turn-handlers/turn-audio')
 
 const resampleFloat32 = (input, fromRate, toRate) => {
@@ -21,7 +22,7 @@ const resampleFloat32 = (input, fromRate, toRate) => {
  * Continuous inbound TEN VAD on the full bot leg (Namo commit/reopen acoustic gate).
  */
 class InboundLane {
-  constructor ({ modelPath, threshold, minSilenceMs, eventEmitter, sessionId, _info, onSpeechStart, onSpeechEnd }) {
+  constructor ({ modelPath, threshold, minSilenceMs, eventEmitter, sessionId, _info, onSpeechStart, onSpeechEnd, inboundRingSamples = DEFAULT_INBOUND_RING_SAMPLES }) {
     this._modelPath = modelPath
     this._threshold = threshold
     this._minSilenceMs = minSilenceMs
@@ -39,7 +40,9 @@ class InboundLane {
     this._speechActive = false
     this._lastSpeechAt = 0
     this._lastSilentAt = Date.now()
+    this._inboundRingSamples = Math.max(SAMPLE_RATE, Math.floor(Number(inboundRingSamples) || DEFAULT_INBOUND_RING_SAMPLES))
     this._cedRing = new Float32Array(0)
+    this._vadUnavailableEmitted = false
     this._loadPromise = TenVadEngine.create({
       modelPath,
       threshold,
@@ -56,6 +59,7 @@ class InboundLane {
           modelPath: this._modelPath,
           error: err && err.message
         })
+        this._emitVadUnavailable(err)
         return null
       })
   }
@@ -64,7 +68,38 @@ class InboundLane {
     return this._speechActive
   }
 
+  get ready () {
+    return !this._loadError && !!this._engine
+  }
+
+  get loadError () {
+    return this._loadError
+  }
+
+  _emitVadUnavailable (err) {
+    if (this._vadUnavailableEmitted) return
+    this._vadUnavailableEmitted = true
+    this._info('voip_vad_unavailable', {
+      sessionId: this._sessionId,
+      modelPath: this._modelPath,
+      error: err && err.message
+    })
+    if (!this._eventEmitter) return
+    try {
+      this._eventEmitter.emit('voip.vadUnavailable', {
+        sessionId: this._sessionId,
+        error: err && err.message
+      })
+    } catch (emitErr) { /* ignore */ }
+  }
+
   getCedAudioWindow (windowSamples = SAMPLE_RATE) {
+    const n = Math.min(windowSamples, this._cedRing.length)
+    if (n <= 0) return null
+    return this._cedRing.subarray(this._cedRing.length - n)
+  }
+
+  getSmartTurnAudioWindow (windowSamples = this._inboundRingSamples) {
     const n = Math.min(windowSamples, this._cedRing.length)
     if (n <= 0) return null
     return this._cedRing.subarray(this._cedRing.length - n)
@@ -130,7 +165,7 @@ class InboundLane {
     merged.set(at16k, this._floatBuffer.length)
     this._floatBuffer = merged
 
-    const ringMax = SAMPLE_RATE * 2
+    const ringMax = this._inboundRingSamples
     const ringMerged = new Float32Array(Math.min(ringMax, this._cedRing.length + at16k.length))
     const copyLen = ringMerged.length
     const tailStart = this._cedRing.length + at16k.length - copyLen

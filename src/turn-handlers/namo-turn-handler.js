@@ -1,12 +1,17 @@
 const { NamoDetector, DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION } = require('../namo-detector')
+const {
+  SmartTurnDetector,
+  DEFAULT_MODEL_ID: SMART_TURN_MODEL_ID,
+  DEFAULT_MODEL_REVISION: SMART_TURN_MODEL_REVISION,
+  DEFAULT_MODEL_FILENAME: SMART_TURN_MODEL_FILENAME
+} = require('../smart-turn-detector')
 const { NamoTurnGate } = require('./namo-turn-gate')
-const { PsstTurnHandler } = require('./psst-turn-handler')
 
 class NamoTurnHandler {
   constructor (ctx) {
     this.ctx = ctx
     this.namoEnabled = true
-    this._psstFallback = null
+    this._failed = false
     this._lastVadSpeechEndAt = null
     this.detector = new NamoDetector({
       modelId: ctx.caps[ctx.Capabilities.VOIP_NAMO_MODEL_ID] || DEFAULT_MODEL_ID,
@@ -15,6 +20,19 @@ class NamoTurnHandler {
       cacheDir: ctx.caps[ctx.Capabilities.VOIP_NAMO_CACHE_DIR] || process.env.BOTIUM_NAMO_CACHE_DIR,
       log: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data })
     })
+    const smartTurnOff = ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_ENABLE] === false ||
+      ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_ENABLE] === 'false'
+    this.smartTurnDetector = smartTurnOff
+      ? null
+      : new SmartTurnDetector({
+        modelId: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_ID] || SMART_TURN_MODEL_ID,
+        revision: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_REVISION] || SMART_TURN_MODEL_REVISION,
+        modelFilename: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_FILENAME] || SMART_TURN_MODEL_FILENAME,
+        modelPath: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MODEL_PATH] || null,
+        cacheDir: ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_CACHE_DIR] || process.env.BOTIUM_SMART_TURN_CACHE_DIR,
+        minAudioMs: Number(ctx.caps[ctx.Capabilities.VOIP_SMART_TURN_MIN_AUDIO_MS]) || 200,
+        log: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data })
+      })
     this.gate = new NamoTurnGate({
       caps: ctx.caps,
       Capabilities: ctx.Capabilities,
@@ -31,6 +49,11 @@ class NamoTurnHandler {
       setLastVadSpeechEndAt: (v) => { this._lastVadSpeechEndAt = v },
       getSpeechEndAtMs: () => (ctx.getSpeechEndAtMs ? ctx.getSpeechEndAtMs() : null),
       getReplyConnectorDeadlineAtMs: () => (ctx.getReplyConnectorDeadlineAtMs ? ctx.getReplyConnectorDeadlineAtMs() : null),
+      getSmartTurnAudio: () => {
+        if (!ctx.inboundLane || typeof ctx.inboundLane.getSmartTurnAudioWindow !== 'function') return null
+        return ctx.inboundLane.getSmartTurnAudioWindow()
+      },
+      smartTurnDetector: this.smartTurnDetector,
       eventEmitter: ctx.eventEmitter,
       sessionId: ctx.sessionId,
       _info: (event, data) => ctx._info(event, { sessionId: ctx.sessionId, ...data }),
@@ -39,9 +62,7 @@ class NamoTurnHandler {
   }
 
   get silenceTimerActive () {
-    if (!this.namoEnabled) {
-      return this._getPsstFallback().silenceTimerActive
-    }
+    if (!this.namoEnabled) return false
     return this.gate.timersActive
   }
 
@@ -49,6 +70,25 @@ class NamoTurnHandler {
     if (!this.namoEnabled) return
     try {
       await this.detector.init()
+      // Do not block SIP/worker setup on Smart Turn model I/O (HF download can take
+      // several seconds). The gate awaits this promise only when a commit needs it.
+      if (this.smartTurnDetector) {
+        this.gate._smartTurnInitPromise = this.smartTurnDetector.init()
+          .catch((err) => {
+            const { _info, sessionId } = this.ctx
+            _info('smart_turn_init_failed', {
+              sessionId,
+              error: err && err.message,
+              action: 'disable_smart_turn'
+            })
+            this.smartTurnDetector = null
+            this.gate.smartTurnDetector = null
+            this.gate.smartTurnEnabled = false
+            return null
+          })
+      } else {
+        this.gate._smartTurnInitPromise = null
+      }
       const { caps, Capabilities, _info, sessionId } = this.ctx
       _info('namo_mode_enabled', {
         sessionId,
@@ -56,38 +96,38 @@ class NamoTurnHandler {
         reopenMs: this.gate.reopenMs,
         maxWaitMs: this.gate.maxWaitMs,
         vadEnabled: this.gate.vadEnabled,
+        smartTurnEnabled: this.gate.smartTurnEnabled,
+        smartTurnThreshold: this.gate.smartTurnThreshold,
         modelId: caps[Capabilities.VOIP_NAMO_MODEL_ID] || DEFAULT_MODEL_ID
       })
     } catch (err) {
-      this._enablePsstFallback('initialization', err)
+      throw this._failNamo('initialization', err)
     }
   }
 
-  _getPsstFallback () {
-    if (!this._psstFallback) {
-      this._psstFallback = new PsstTurnHandler(this.ctx)
-    }
-    return this._psstFallback
-  }
-
-  _enablePsstFallback (phase, err) {
-    const { caps, Capabilities, _info, sessionId } = this.ctx
-    const fallbackHandling = caps[Capabilities.VOIP_NAMO_FALLBACK_HANDLING] || 'PSST'
+  _failNamo (phase, err) {
+    const { _info, sessionId } = this.ctx
     this.namoEnabled = false
-    this.gate.reset()
+    this._failed = true
+    this.gate.failClosed()
+    if (typeof this.ctx.onNamoFailed === 'function') {
+      this.ctx.onNamoFailed({ phase })
+    }
+    const detail = (err && err.message) || String(err || 'unknown error')
+    const message = `EOU/Namo turn detection failed (${phase}): ${detail}`
     _info('namo_model_error', {
       sessionId,
       phase,
-      error: err && err.message,
-      action: 'fallback',
-      fallbackHandling
+      error: detail,
+      action: 'fail'
     })
+    return new Error(message)
   }
 
   _onInferenceError (err) {
-    this._enablePsstFallback('inference', err)
-    if (this.ctx.botMsgs && this.ctx.botMsgs.length > 0) {
-      this._getPsstFallback().onFinalBuffered()
+    const failure = this._failNamo('inference', err)
+    if (typeof this.ctx.queueBotError === 'function') {
+      this.ctx.queueBotError(failure)
     }
   }
 
@@ -116,28 +156,22 @@ class NamoTurnHandler {
   }
 
   onFinalBuffered () {
-    if (!this.namoEnabled) {
-      this._getPsstFallback().onFinalBuffered()
-      return
-    }
+    if (!this.namoEnabled) return
     this.gate.onFinalBuffered()
   }
 
   onSpeechResumed (withinCap) {
-    if (!this.namoEnabled) {
-      if (withinCap) this._getPsstFallback().onSpeechResumed(withinCap)
-      return
-    }
+    if (!this.namoEnabled) return
     if (withinCap) this.gate.onSpeechResumed()
   }
 
   onPartialNewUtterance () {
-    if (!this.namoEnabled) {
-      this._getPsstFallback().onPartialNewUtterance()
-    }
+    // Namo gate does not re-arm on partials
   }
 
   forceFlush (reason) {
+    // Terminal Namo failure: never emit uncommitted buffer via Stop/disconnect flush.
+    if (this._failed) return
     if (this.namoEnabled) {
       this.gate.forceFlush(reason)
     } else if (this.ctx.botMsgs && this.ctx.botMsgs.length > 0) {
@@ -150,18 +184,12 @@ class NamoTurnHandler {
   }
 
   clearTimer (reason) {
-    if (!this.namoEnabled) {
-      this._getPsstFallback().clearTimer(reason)
-      return
-    }
+    if (!this.namoEnabled) return
     this.gate.clearTimers()
   }
 
   reset () {
-    if (!this.namoEnabled) {
-      this._getPsstFallback().reset()
-      return
-    }
+    if (!this.namoEnabled) return
     this.gate.reset()
   }
 

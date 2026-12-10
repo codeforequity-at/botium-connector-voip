@@ -8,7 +8,7 @@ VoIP calls buffer Azure (or other) STT finals, then **Namo** scores joined text 
 |-------|------|
 | Namo (`videosdk-live/Namo-Turn-Detector-v1-English`) | ONNX + tokenizer; auto-download on first call |
 | TEN VAD (`ten-vad.int8.onnx`) | Bundled under `assets/models/`; continuous `InboundLane` |
-| PSST timer | **Fallback only** when Namo fails to load (`VOIP_NAMO_FALLBACK_HANDLING`, default `PSST`) |
+| PSST timer | Used when `VOIP_STT_MESSAGE_HANDLING` is **PSST** / **JOIN**; **not** a fallback when EOU/Namo fails |
 
 Only **committed** turns call `queueBotSays`. See [TURN-DETECTION.md](./TURN-DETECTION.md).
 

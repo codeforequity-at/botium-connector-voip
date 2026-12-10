@@ -35,7 +35,8 @@ const {
 const {
   HANDLING_EOU,
   isEouHandling,
-  isBufferedSttHandling
+  isBufferedSttHandling,
+  normalizeHandling
 } = require('./stt-message-handling')
 const {
   appendFullRecordingChunk,
@@ -60,6 +61,15 @@ const WS_DEBUG_BASE64_FIELD_NAMES = new Set([
 
 const _info = (event, data) => {
   console.info(formatConnectorInfoLine(event, data))
+}
+
+// Botium Box classifies VoIP errors containing "call ended" as a peer hangup
+// (disconnectReason 'bot_hangup'), so keep that phrase in the remote message.
+const describeCallEnd = (callEnd) => {
+  const after = _.isFinite(callEnd.connectDurationSec) ? ` after ${callEnd.connectDurationSec}s` : ''
+  return callEnd.endedBy === 'remote'
+    ? `Call ended by the remote side (bot, contact centre or carrier)${after} - the test did not hang up`
+    : `Call ended by the test platform${after}`
 }
 
 /** DTMF for RTP/PJSIP: 0–9, *, #, A–D. Strips spaces and other separators so the worker gets one compact string. */
@@ -170,6 +180,9 @@ const Capabilities = {
   VOIP_NAMO_REOPEN_MS: 'VOIP_NAMO_REOPEN_MS',
   VOIP_NAMO_REOPEN_FAST_MS: 'VOIP_NAMO_REOPEN_FAST_MS',
   VOIP_NAMO_REOPEN_FAST_EOU: 'VOIP_NAMO_REOPEN_FAST_EOU',
+  VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE: 'VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE',
+  VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR: 'VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR',
+  VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES: 'VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES',
   VOIP_NAMO_QUESTION_MIN_CHARS: 'VOIP_NAMO_QUESTION_MIN_CHARS',
   VOIP_NAMO_MIN_SEGMENT_CHARS: 'VOIP_NAMO_MIN_SEGMENT_CHARS',
   VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS: 'VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS',
@@ -184,20 +197,25 @@ const Capabilities = {
   VOIP_NAMO_MODEL_REVISION: 'VOIP_NAMO_MODEL_REVISION',
   VOIP_NAMO_MODEL_PATH: 'VOIP_NAMO_MODEL_PATH',
   VOIP_NAMO_CACHE_DIR: 'VOIP_NAMO_CACHE_DIR',
+  VOIP_SMART_TURN_ENABLE: 'VOIP_SMART_TURN_ENABLE',
+  VOIP_SMART_TURN_THRESHOLD: 'VOIP_SMART_TURN_THRESHOLD',
+  VOIP_SMART_TURN_MODEL_ID: 'VOIP_SMART_TURN_MODEL_ID',
+  VOIP_SMART_TURN_MODEL_REVISION: 'VOIP_SMART_TURN_MODEL_REVISION',
+  VOIP_SMART_TURN_MODEL_FILENAME: 'VOIP_SMART_TURN_MODEL_FILENAME',
+  VOIP_SMART_TURN_MODEL_PATH: 'VOIP_SMART_TURN_MODEL_PATH',
+  VOIP_SMART_TURN_CACHE_DIR: 'VOIP_SMART_TURN_CACHE_DIR',
+  VOIP_SMART_TURN_MIN_AUDIO_MS: 'VOIP_SMART_TURN_MIN_AUDIO_MS',
   VOIP_NAMO_FALLBACK_HANDLING: 'VOIP_NAMO_FALLBACK_HANDLING',
   VOIP_HALF_DUPLEX_ENABLE: 'VOIP_HALF_DUPLEX_ENABLE',
   VOIP_OUTBOUND_GATE_QUIET_MS: 'VOIP_OUTBOUND_GATE_QUIET_MS',
   VOIP_OUTBOUND_GATE_MAX_WAIT_MS: 'VOIP_OUTBOUND_GATE_MAX_WAIT_MS',
   VOIP_OUTBOUND_GATE_STT_PARTIAL_MS: 'VOIP_OUTBOUND_GATE_STT_PARTIAL_MS',
+  VOIP_DTMF_GATE_QUIET_MS: 'VOIP_DTMF_GATE_QUIET_MS',
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 'VOIP_DTMF_GATE_MAX_WAIT_MS',
   VOIP_CED_ENABLE: 'VOIP_CED_ENABLE',
   VOIP_CED_TINY_MODEL_PATH: 'VOIP_CED_TINY_MODEL_PATH',
   VOIP_CED_SPEECH_PROB_MIN: 'VOIP_CED_SPEECH_PROB_MIN',
   VOIP_CED_MUSIC_PROB_MIN: 'VOIP_CED_MUSIC_PROB_MIN',
-  VOIP_IVR_DEFER_DELIVERY_ENABLE: 'VOIP_IVR_DEFER_DELIVERY_ENABLE',
-  VOIP_IVR_DELIVERY_QUIET_MS: 'VOIP_IVR_DELIVERY_QUIET_MS',
-  VOIP_IVR_JOIN_TIMEOUT_MS: 'VOIP_IVR_JOIN_TIMEOUT_MS',
-  VOIP_IVR_MAX_JOIN_CHUNKS: 'VOIP_IVR_MAX_JOIN_CHUNKS',
-  VOIP_IVR_DELIVERY_MAX_WAIT_MS: 'VOIP_IVR_DELIVERY_MAX_WAIT_MS',
   VOIP_REPLY_BUDGET_MS: 'VOIP_REPLY_BUDGET_MS',
   VOIP_REPLY_COACH_RESERVE_MS: 'VOIP_REPLY_COACH_RESERVE_MS',
   VOIP_REPLY_WIRE_RESERVE_MS: 'VOIP_REPLY_WIRE_RESERVE_MS',
@@ -258,6 +276,9 @@ const Defaults = {
   VOIP_NAMO_REOPEN_MS: 800,
   VOIP_NAMO_REOPEN_FAST_MS: 250,
   VOIP_NAMO_REOPEN_FAST_EOU: 0.99,
+  VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE: true,
+  VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR: 0.75,
+  VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES: 2,
   VOIP_NAMO_QUESTION_MIN_CHARS: 28,
   VOIP_NAMO_MIN_SEGMENT_CHARS: 12,
   VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS: 1500,
@@ -272,14 +293,11 @@ const Defaults = {
   VOIP_OUTBOUND_GATE_QUIET_MS: 430,
   VOIP_OUTBOUND_GATE_MAX_WAIT_MS: 5000,
   VOIP_OUTBOUND_GATE_STT_PARTIAL_MS: 1500,
+  VOIP_DTMF_GATE_QUIET_MS: 6000,
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 30000,
   VOIP_CED_ENABLE: true,
   VOIP_CED_SPEECH_PROB_MIN: 0.35,
   VOIP_CED_MUSIC_PROB_MIN: 0.45,
-  VOIP_IVR_DEFER_DELIVERY_ENABLE: true,
-  VOIP_IVR_DELIVERY_QUIET_MS: 400,
-  VOIP_IVR_JOIN_TIMEOUT_MS: 1500,
-  VOIP_IVR_MAX_JOIN_CHUNKS: 4,
-  VOIP_IVR_DELIVERY_MAX_WAIT_MS: 2500,
   VOIP_REPLY_BUDGET_MS: 0,
   VOIP_REPLY_COACH_RESERVE_MS: 2500,
   VOIP_REPLY_WIRE_RESERVE_MS: 800,
@@ -342,6 +360,7 @@ class BotiumConnectorVoip {
     this._lastBotSaysText = null
     this._replyTrace = null
     this._activeUserSaysVoipAgent = null
+    this._userSaysInFlight = false
     this._speculativeTurnToken = 0
     this._sessionGeneration = 0
     this._convoStepListener = null
@@ -361,15 +380,24 @@ class BotiumConnectorVoip {
     const userCaps = this.caps || {}
     this.caps = Object.assign({}, Defaults, userCaps)
     applyOtsLatencyProfile(this.caps, userCaps, Capabilities, Defaults)
-    const turnHandlerKey = String(this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU).toUpperCase()
-    const handlingKey = String(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] || '').toUpperCase()
-    if (turnHandlerKey === HANDLING_EOU && handlingKey === 'PSST') {
-      _info('voip_handling_legacy_composite', {
+    // Keep handler selection and connector PSST/EOU branches on the same mode.
+    const turnHandlerKey = normalizeHandling(
+      this.caps[Capabilities.VOIP_STT_TURN_HANDLER] || HANDLING_EOU
+    )
+    this.caps[Capabilities.VOIP_STT_TURN_HANDLER] = turnHandlerKey
+    let handlingKey = normalizeHandling(this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING])
+    // Explicit PSST turn handler must not leave MESSAGE_HANDLING=EOU (worker STT URL /
+    // silence updates would stay on the EOU path while the timer handler is PSST).
+    if (turnHandlerKey === 'PSST' && (handlingKey === HANDLING_EOU || !handlingKey)) {
+      _info('voip_handling_aligned_to_psst_handler', {
         sessionId: this.sessionId || null,
-        from: 'PSST',
-        to: HANDLING_EOU
+        from: handlingKey || null,
+        to: 'PSST'
       })
-      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = HANDLING_EOU
+      handlingKey = 'PSST'
+    }
+    if (handlingKey) {
+      this.caps[Capabilities.VOIP_STT_MESSAGE_HANDLING] = handlingKey
     }
     debug(this.caps.VOIP_STT_MESSAGE_HANDLING)
 
@@ -458,6 +486,7 @@ class BotiumConnectorVoip {
 
     if (this._sttEndRecovery) this._sttEndRecovery.clear()
     this.stopCalled = false
+    this._namoTurnFailed = false
     this._sessionGeneration++
     const sessionGeneration = this._sessionGeneration
     this.recordingId = randomUUID()
@@ -466,8 +495,15 @@ class BotiumConnectorVoip {
     this.fullRecordAttachmentEmitted = false
     this.fullRecordState = createFullRecordingState()
     this.end = false
+    // Set only by recording frames or socket close. `end` also flips on
+    // conversation-level ends (silence timeout, error frames) while the worker
+    // still owes the recording, so Stop() must not wait on `end`. Error frames
+    // are not terminal: the worker keeps the call alive after non-fatal errors
+    // and always closes the socket once the call is finished.
+    this.workerDone = false
     this.connected = false
     this.callDisconnected = false
+    this.callEnd = null
     this._callSession = createCallSessionState()
     this._terminalSignalEmitted = false
     this._botCommitGeneration = 0
@@ -545,7 +581,11 @@ class BotiumConnectorVoip {
           debug(`${this.sessionId} - sendBotMsg: saving turn start error: ${err && err.message}`)
         }
       }
-      setTimeout(() => this.queueBotSays(botMsg), 0)
+      if (this._userSaysInFlight) {
+        this.queueBotSays(botMsg)
+      } else {
+        setTimeout(() => this.queueBotSays(botMsg), 0)
+      }
     }
 
     const joinBotMsg = (botMsgs, joinLastPrevMsg) => {
@@ -653,7 +693,6 @@ class BotiumConnectorVoip {
       sessionId: connector.sessionId,
       _info
     })
-    connector._ivrDelivery = { cancelPending: () => {} }
     const flushBufferedBotMsgs = flushBufferedBotMsgsImmediate
 
     const commitNamoFlush = (botMsg) => {
@@ -702,14 +741,38 @@ class BotiumConnectorVoip {
       },
       flushBufferedBotMsgs,
       commitNamoFlush,
-      realFlush: flushBufferedBotMsgsImmediate
+      realFlush: flushBufferedBotMsgsImmediate,
+      onNamoFailed: () => {
+        // Stale predict rejections from a prior Start must not poison this session.
+        // Still latch during Stop (same generation) so flushPendingBotMsgs cannot
+        // emit the uncommitted buffer after forceFlush no-ops.
+        if (connector._sessionGeneration !== sessionGeneration) return
+        connector._namoTurnFailed = true
+        connector.botMsgs = []
+        connector.lastPartialBotMsg = null
+      },
+      queueBotError: (err) => {
+        const gen = sessionGeneration
+        setTimeout(() => {
+          if (connector.stopCalled) return
+          if (connector._sessionGeneration !== gen) return
+          connector.queueBotSays(err)
+        }, 0)
+      }
     }
 
     connector.turnHandler = createTurnHandler(connector.caps, Capabilities, turnHandlerCtx)
     if (connector.turnHandler && connector.turnHandler.init) {
-      connector._turnHandlerInitPromise = connector.turnHandler.init().catch((err) => {
+      try {
+        await connector.turnHandler.init()
+      } catch (err) {
         _info('namo_turn_handler_init_error', { sessionId: connector.sessionId, error: err && err.message })
-      })
+        throw err
+      }
+    }
+    // Namo init can download models; Stop (or a newer Start) may have won meanwhile.
+    if (connector.stopCalled || connector._sessionGeneration !== sessionGeneration) {
+      throw new Error('VoIP session stopped')
     }
     const armJoinSilenceTimer = () => connector.turnHandler.onFinalBuffered()
 
@@ -733,6 +796,18 @@ class BotiumConnectorVoip {
         if (reason === 'callinfo_disconnected') {
           connector._emitTerminalWaitBotSignal('peer_hangup', null)
         }
+      }
+      if (connector._namoTurnFailed) {
+        sttEndRecovery.clear()
+        this.botMsgs = []
+        this.lastPartialBotMsg = null
+        _info('stt_flush_noop', {
+          sessionId: this.sessionId,
+          reason,
+          outcome: 'namo_failed',
+          sttPartialCount: this.sttPartialCount || 0
+        })
+        return
       }
       if (reason === 'callinfo_disconnected' &&
         (!this.botMsgs || this.botMsgs.length === 0) && this.lastPartialBotMsg) {
@@ -1050,12 +1125,14 @@ class BotiumConnectorVoip {
           debug(err)
           if (!this.wsOpened) {
             this.end = true
+            this.workerDone = true
             reject(new Error(`${this.sessionId} - Websocket connection to ${wsEndpoint} error: ${err.message || err}`))
           }
         })
         sessionWs.on('close', (code, reason) => {
           if (this._sessionGeneration !== sessionGeneration || this.ws !== sessionWs) return
           const reasonText = (reason && reason.toString()) || ''
+          this.workerDone = true
           if (this.stopCalled || this.end || this.callDisconnected) {
             // Unblocks the Stop() wait when the worker closes without a final recording frame.
             this.end = true
@@ -1214,7 +1291,8 @@ class BotiumConnectorVoip {
                 testSessionId: this.caps.VOIP_TEST_SESSION_ID || null,
                 testSessionJobId: this.caps.VOIP_TEST_SESSION_JOB_ID || null,
                 voipSessionId: this.sessionId || null,
-                recordingId: this.recordingId
+                recordingId: this.recordingId,
+                callEnd: this.callEnd ? { ...this.callEnd, description: describeCallEnd(this.callEnd) } : null
               }
             })
             this.fullRecordAttachmentEmitted = true
@@ -1309,6 +1387,16 @@ class BotiumConnectorVoip {
               connectDurationSec: parsedData.connectDuration || null,
               sttPartialCount: this.sttPartialCount
             })
+            // Post-Stop callinfo frames are dropped above, so reaching this
+            // point means the connector never asked the worker to hang up.
+            if (!this.callEnd && this.connected) {
+              this.callEnd = {
+                endedBy: 'remote',
+                connectDurationSec: _.isFinite(parsedData.connectDuration) ? parsedData.connectDuration : null,
+                totalDurationSec: _.isFinite(parsedData.totalDuration) ? parsedData.totalDuration : null
+              }
+              _info('call_ended', { sessionId: this.sessionId, ...this.callEnd, description: describeCallEnd(this.callEnd) })
+            }
             flushPendingBotMsgs('callinfo_disconnected')
             // Some workers may disconnect without sending fullRecordEnd.
             // If we already buffered full-record chunks, emit them now.
@@ -1335,10 +1423,18 @@ class BotiumConnectorVoip {
             // ("Disconnected because of error - Reason: 487 Request Terminated")
             // and does not set a dedicated `code` field, so detect 487 from both.
             const is487 = parsedData.code === 487 || parsedData.code === '487' || /\b487\b/.test(errMsg) || /request terminated/i.test(errMsg)
-            // A transient '487 Request Terminated' that arrives before the call
-            // connects: retry the whole call setup instead of failing the test.
-            if (is487 && !this.connected && setup487Retries < max487Retries) {
-              _info('ws_error_msg', { sessionId: this.sessionId, message: parsedData.message || null, code: parsedData.code || null, retrying487: true })
+            const is415 = parsedData.code === 415 || parsedData.code === '415' || /\b415\b/.test(errMsg) || /unsupported media type/i.test(errMsg)
+            const isPreConnectSetupSipError = is487 || is415
+            // Transient SIP errors before media connects (487, intermittent 415 from
+            // SBC/worker): retry the whole call setup instead of failing the test.
+            if (isPreConnectSetupSipError && !this.connected && setup487Retries < max487Retries) {
+              _info('ws_error_msg', {
+                sessionId: this.sessionId,
+                message: parsedData.message || null,
+                code: parsedData.code || null,
+                retryingCallSetup: true,
+                sipCode: is415 ? 415 : is487 ? 487 : null
+              })
               retryCallSetup487(errMsg)
               return
             }
@@ -1441,6 +1537,7 @@ class BotiumConnectorVoip {
             // dropped when Stop() clears the PSST silence timer on teardown.
             flushPendingBotMsgs('fullRecordEnd')
             this.end = true
+            this.workerDone = true
           }
 
           if (parsedData && parsedData.type === 'agentPlaybackStarted') {
@@ -1543,6 +1640,7 @@ class BotiumConnectorVoip {
             }
             flushPendingBotMsgs('fullRecord')
             this.end = true
+            this.workerDone = true
           }
 
           if (parsedData && parsedData.data && parsedData.data.final === false) {
@@ -1629,10 +1727,14 @@ class BotiumConnectorVoip {
                   }
                 }
                 if (matched && this.botMsgs.length > 0) {
-                  sendBotMsg(joinBotMsg(this.botMsgs, this.joinLastPrevMsg))
-                  this.firstMsg = false
-                  this.joinLastPrevMsg = this.botMsgs[this.botMsgs.length - 1]
-                  this.botMsgs = []
+                  if (connector._namoTurnFailed) {
+                    this.botMsgs = []
+                  } else {
+                    sendBotMsg(joinBotMsg(this.botMsgs, this.joinLastPrevMsg))
+                    this.firstMsg = false
+                    this.joinLastPrevMsg = this.botMsgs[this.botMsgs.length - 1]
+                    this.botMsgs = []
+                  }
                 }
               }
             }
@@ -1740,9 +1842,6 @@ class BotiumConnectorVoip {
                 if (Number.isFinite(speechEndAt)) {
                   this._turnSpeechEndAtMs = speechEndAt
                 }
-                if (this._ivrDelivery && this._ivrDelivery.cancelPending) {
-                  this._ivrDelivery.cancelPending()
-                }
                 if (connector.turnHandler && connector.turnHandler.shouldSuppressSttFinal &&
                   connector.turnHandler.shouldSuppressSttFinal(normalizedMsgText)) {
                   return
@@ -1807,7 +1906,9 @@ class BotiumConnectorVoip {
         this.ws = null
         this.wsOpened = false
         this.end = false
+        this.workerDone = false
         this.callDisconnected = false
+        this.callEnd = null
         setTimeout(() => {
           establishCall().catch(err => reject(new Error('Error: ' + err)))
         }, this.caps[Capabilities.VOIP_CALL_SETUP_RETRY_487_TIMEOUT])
@@ -1847,6 +1948,7 @@ class BotiumConnectorVoip {
     if (!this._callSession) return
     const terminal = this._callSession.markTerminal(reason, { message: message || null })
     this._terminalSignalEmitted = true
+    if (this.callEnd && this.callEnd.endedBy === 'remote') return
     if (!this.connected && reason === 'peer_hangup') return
     const err = new Error(message || `Call disconnected (${terminal.disconnectReason})`)
     err.isCallDisconnected = true
@@ -2059,8 +2161,16 @@ class BotiumConnectorVoip {
    * Call already ended: do not wire audio/DTMF; resolve UserSays so scripted/coach steps
    * do not fail with stability or send errors.
    */
-  _finishUserSaysOnCallEnded (resolve, { meTurnIndex, trigger, msg } = {}) {
+  _finishUserSaysOnCallEnded (resolve, { reject, meTurnIndex, trigger, msg } = {}) {
     if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+    if (this.callEnd && this.callEnd.endedBy === 'remote') {
+      const err = new Error(describeCallEnd(this.callEnd))
+      if (reject) {
+        reject(err)
+        return
+      }
+      throw err
+    }
     if (!this._holdInboundForOutboundGate) {
       this._publishHeldInbound()
     }
@@ -2084,11 +2194,11 @@ class BotiumConnectorVoip {
 
   _rejectUserSaysOutboundErr (reject, err, resolve, ctx) {
     if (err && err.voipOutboundDisposition === 'terminal_blocked') {
-      this._finishUserSaysOnCallEnded(resolve, { ...ctx, trigger: 'terminal_blocked' })
+      this._finishUserSaysOnCallEnded(resolve, { reject, ...ctx, trigger: 'terminal_blocked' })
       return true
     }
     if (this._isCallEndedForOutbound()) {
-      this._finishUserSaysOnCallEnded(resolve, { ...ctx, trigger: 'call_ended' })
+      this._finishUserSaysOnCallEnded(resolve, { reject, ...ctx, trigger: 'call_ended' })
       return true
     }
     reject(err)
@@ -2211,6 +2321,15 @@ class BotiumConnectorVoip {
             if (!this.inboundLane) {
               return { allowed: true, reason: 'no_lane', waitedMs: 0 }
             }
+            if (this.inboundLane.loadError || !this.inboundLane.ready) {
+              return {
+                allowed: false,
+                reason: 'vad_unavailable',
+                waitedMs: 0,
+                sttOrSpeechActive: false,
+                quietMs: 0
+              }
+            }
             const quietMs = parseInt(this.caps[Capabilities.VOIP_DTMF_GATE_QUIET_MS], 10)
             const hardMaxWaitMs = parseInt(this.caps[Capabilities.VOIP_DTMF_GATE_MAX_WAIT_MS], 10)
             const dtmfQuiet = _.isFinite(quietMs) && quietMs > 0 ? quietMs : 6000
@@ -2244,6 +2363,7 @@ class BotiumConnectorVoip {
 
           if (this._isCallEndedForOutbound()) {
             return this._finishUserSaysOnCallEnded(resolve, {
+              reject,
               meTurnIndex,
               trigger: 'post_gate',
               msg
@@ -2282,6 +2402,7 @@ class BotiumConnectorVoip {
               _info('voip_prompt_stability_expired', { sessionId: this.sessionId, ...stableWait })
               if (this._isCallEndedForOutbound()) {
                 return this._finishUserSaysOnCallEnded(resolve, {
+                  reject,
                   meTurnIndex,
                   trigger: 'prompt_stability',
                   msg
@@ -2357,7 +2478,7 @@ class BotiumConnectorVoip {
           }
           const sendAgentWire = (request) => {
             if (this._isCallEndedForOutbound()) {
-              this._finishUserSaysOnCallEnded(resolve, { meTurnIndex, trigger: 'pre_wire', msg })
+              this._finishUserSaysOnCallEnded(resolve, { reject, meTurnIndex, trigger: 'pre_wire', msg })
               return false
             }
             this._releaseHeldInboundOnWire()
@@ -2376,6 +2497,25 @@ class BotiumConnectorVoip {
             this._finalizeWallPipeline(msg.voipAgent)
             return true
           }
+          const recordDtmfSuppressed = (digits) => {
+            const payload = {
+              sessionId: this.sessionId,
+              reason: dtmfGateResult.reason,
+              waitedMs: dtmfGateResult.waitedMs,
+              sttOrSpeechActive: dtmfGateResult.sttOrSpeechActive,
+              quietMs: dtmfGateResult.quietMs,
+              digits
+            }
+            _info('dtmf_suppressed', payload)
+            stampAgentWire('dtmf', 0, {
+              suppressedDtmf: true,
+              suppressionReason: dtmfGateResult.reason,
+              digitCount: digits ? digits.length : 0,
+              dtmfDigits: digits
+            })
+            this._recordPendingTurnAudio(msg.voipAgent, 0, meTurnIndex)
+            resolve()
+          }
           // Twilio default: 100 ms tone + 100 ms gap per digit. Drives agent-bar width only.
           const DTMF_AGENT_BAR_MS_PER_DIGIT = DTMF_MS_PER_DIGIT
 
@@ -2386,9 +2526,7 @@ class BotiumConnectorVoip {
               return resolve()
             }
             if (suppressDtmfSend()) {
-              stampAgentWire('dtmf', 0, { suppressedDtmf: true, suppressionReason: dtmfGateResult.reason, digitCount: digits.length, dtmfDigits: digits })
-              this._recordPendingTurnAudio(msg.voipAgent, 0, meTurnIndex)
-              return resolve()
+              return recordDtmfSuppressed(digits)
             }
             debug(`Sending DTMF digits: ${digits}`)
             const request = JSON.stringify({
@@ -2412,9 +2550,7 @@ class BotiumConnectorVoip {
                 return resolve()
               }
               if (suppressDtmfSend()) {
-                stampAgentWire('dtmf', 0, { suppressedDtmf: true, suppressionReason: dtmfGateResult.reason, digitCount: digits.length, dtmfDigits: digits })
-                this._recordPendingTurnAudio(msg.voipAgent, 0, meTurnIndex)
-                return resolve()
+                return recordDtmfSuppressed(digits)
               }
               if (digits !== String(rawDigits).replace(/\s/g, '')) {
                 debug(`Sending DTMF from messageText (sanitized): "${rawDigits}" -> "${digits}"`)
@@ -2539,12 +2675,12 @@ class BotiumConnectorVoip {
           // heard-trace telemetry (voip_reply_trace_heard) is logged from the
           // agentPlaybackStarted handler once playback is audible on the recording.
           if (this._isCallEndedForOutbound()) {
-            return this._finishUserSaysOnCallEnded(resolve, { meTurnIndex, trigger: 'pre_resolve', msg })
+            return this._finishUserSaysOnCallEnded(resolve, { reject, meTurnIndex, trigger: 'pre_resolve', msg })
           }
           this._recordPendingTurnAudio(msg.voipAgent, requestedDurationMs, meTurnIndex)
           resolve()
         } catch (err) {
-          this._rejectUserSaysOutboundErr(reject, err, resolve, { meTurnIndex, msg })
+          this._rejectUserSaysOutboundErr(reject, err, resolve, { reject, meTurnIndex, msg })
         }
       }, 0)
       })
@@ -2988,6 +3124,16 @@ class BotiumConnectorVoip {
     }
   }
 
+  getBotCommitGeneration () {
+    return this._botCommitGeneration || 0
+  }
+
+  hasBotTurnCommittedSince (snap) {
+    const baseline = Number(snap)
+    if (!Number.isFinite(baseline)) return false
+    return this.getBotCommitGeneration() > baseline
+  }
+
   _captureUserSaysStart (msgPreview) {
     if (!this._replyTrace) return
     const now = Date.now()
@@ -3109,10 +3255,13 @@ class BotiumConnectorVoip {
   }
 
   _voipWsCanSend () {
-    return !this.stopCalled && this.ws && this.ws.readyState === WebSocket.OPEN
+    return !this.stopCalled && !this.callDisconnected && this.ws && this.ws.readyState === WebSocket.OPEN
   }
 
   _sendUserSaysWs (request) {
+    if (this.callEnd && this.callEnd.endedBy === 'remote') {
+      throw new Error(describeCallEnd(this.callEnd))
+    }
     if (!this._voipWsCanSend()) {
       throw new Error('VoIP session stopped')
     }
@@ -3122,6 +3271,10 @@ class BotiumConnectorVoip {
   async Stop () {
     debug(`${this.sessionId} - Stop called`)
     this.stopCalled = true
+    if (!this.callEnd && this.connected && !this.callDisconnected) {
+      this.callEnd = { endedBy: 'test_platform', connectDurationSec: null, totalDurationSec: null }
+      _info('call_ended', { sessionId: this.sessionId, ...this.callEnd, description: describeCallEnd(this.callEnd) })
+    }
     if (this.turnHandler) {
       this.turnHandler.clearTimer('stop')
       this.turnHandler.reset()
@@ -3150,7 +3303,7 @@ class BotiumConnectorVoip {
           finish()
         }, 100000)
         this._stopWaitInterval = setInterval(() => {
-          if (this.end) {
+          if (this.workerDone) {
             finish()
           }
         }, 100)
@@ -3177,6 +3330,7 @@ class BotiumConnectorVoip {
     if (this.ws === sessionWs) this.ws = null
     this.wsOpened = false
     this.end = false
+    this.workerDone = false
     this.convoStep = null
     this.firstSttInfoReceived = false
     if (this._convoStepListener) {

@@ -21,7 +21,9 @@ const Capabilities = {
   VOIP_NAMO_DTMF_ECHO_MS: 'VOIP_NAMO_DTMF_ECHO_MS',
   VOIP_NAMO_VAD_SHORT_SEGMENT_MERGE_MS: 'VOIP_NAMO_VAD_SHORT_SEGMENT_MERGE_MS',
   VOIP_NAMO_VAD_ENABLE: 'VOIP_NAMO_VAD_ENABLE',
-  VOIP_STT_MESSAGE_HANDLING_DELIMITER: 'VOIP_STT_MESSAGE_HANDLING_DELIMITER'
+  VOIP_STT_MESSAGE_HANDLING_DELIMITER: 'VOIP_STT_MESSAGE_HANDLING_DELIMITER',
+  VOIP_SMART_TURN_ENABLE: 'VOIP_SMART_TURN_ENABLE',
+  VOIP_SMART_TURN_THRESHOLD: 'VOIP_SMART_TURN_THRESHOLD'
 }
 
 const makeGate = (overrides = {}) => {
@@ -78,6 +80,82 @@ test('reopen during soft_ended keeps a single commit after speech resumes', asyn
   assert.equal(commits.length, 0)
 })
 
+test('_recordFinalGap records post-commit wall gaps for paced rhythm', () => {
+  const { gate } = makeGate()
+  gate.lastCommittedAt = Date.now() - 3200
+  gate.turnState = null
+  const gap = gate._recordFinalGap()
+  assert.ok(gap > 3000)
+  assert.equal(gate.finalGaps.length, 1)
+})
+
+test('defers reopen commit under paced delivery until vad merges next clause', async () => {
+  const messages = [{
+    messageText: 'Option one.',
+    sourceData: { data: { speechEndSec: 10 } }
+  }]
+  const commits = []
+  const { gate, setVadActive } = makeGate({
+    caps: {
+      [Capabilities.VOIP_NAMO_EOU_THRESHOLD]: 0.85,
+      [Capabilities.VOIP_NAMO_MIN_WAIT_MS]: 0,
+      [Capabilities.VOIP_NAMO_MAX_WAIT_MS]: 30000,
+      [Capabilities.VOIP_NAMO_REOPEN_MS]: 500,
+      [Capabilities.VOIP_NAMO_REOPEN_FAST_MS]: 250,
+      [Capabilities.VOIP_NAMO_REOPEN_FAST_EOU]: 0.99,
+      [Capabilities.VOIP_NAMO_EMIT_STABLE_MS]: 0,
+      [Capabilities.VOIP_NAMO_VAD_ENABLE]: true,
+      [Capabilities.VOIP_STT_MESSAGE_HANDLING_DELIMITER]: ' '
+    },
+    getMessages: () => messages,
+    commitFlush: (msg) => commits.push(msg)
+  })
+  gate.speechTimelineGaps.push(3200, 3400)
+  gate.finalGaps.push(3000, 3100)
+  gate.pendingStartedAt = Date.now()
+  setVadActive(false)
+  gate._softEndTurn('model_complete', { eouProbability: 0.999, incompleteProbability: 0.01, inferenceMs: 1 })
+  assert.equal(gate.turnState, TURN_SOFT_ENDED)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(commits.length, 0)
+  messages.push({ messageText: 'Option two.', sourceData: { data: { speechEndSec: 14 } } })
+  setVadActive(true)
+  gate.onVadSpeechStart()
+  assert.ok(gate._messages.length >= 2)
+})
+
+test('paced reopen delay allows vad reopen before commit on next menu clause', async () => {
+  const messages = [{ messageText: 'First option.', sourceData: {} }]
+  const commits = []
+  const { gate, setVadActive } = makeGate({
+    caps: {
+      [Capabilities.VOIP_NAMO_EOU_THRESHOLD]: 0.85,
+      [Capabilities.VOIP_NAMO_MIN_WAIT_MS]: 0,
+      [Capabilities.VOIP_NAMO_MAX_WAIT_MS]: 30000,
+      [Capabilities.VOIP_NAMO_REOPEN_MS]: 500,
+      [Capabilities.VOIP_NAMO_REOPEN_FAST_MS]: 250,
+      [Capabilities.VOIP_NAMO_REOPEN_FAST_EOU]: 0.99,
+      [Capabilities.VOIP_NAMO_EMIT_STABLE_MS]: 0,
+      [Capabilities.VOIP_NAMO_VAD_ENABLE]: true,
+      [Capabilities.VOIP_STT_MESSAGE_HANDLING_DELIMITER]: ' '
+    },
+    getMessages: () => messages,
+    commitFlush: (msg) => commits.push(msg)
+  })
+  gate.finalGaps.push(1200, 1300)
+  gate.pendingStartedAt = Date.now()
+  gate.onFinalBuffered()
+  setVadActive(false)
+  gate._softEndTurn('model_complete', { eouProbability: 0.999, incompleteProbability: 0.01, inferenceMs: 1 })
+  assert.ok(gate._resolveReopenDelay(gate.pendingVadResult) >= 900)
+  messages.push({ messageText: 'Second option.', sourceData: {} })
+  await new Promise((r) => setTimeout(r, 120))
+  setVadActive(true)
+  gate.onVadSpeechStart()
+  assert.equal(commits.length, 0)
+  assert.ok(gate._messages.length >= 2)
+})
+
 test('shouldSuppressSttText drops digit-only echo after agent DTMF', () => {
   const { gate } = makeGate()
   gate.noteAgentDtmf()
@@ -131,6 +209,14 @@ test('_resolveReopenDelay uses fast reopen for high EOU', () => {
   const { gate } = makeGate()
   assert.equal(gate._resolveReopenDelay({ eouProbability: 0.995 }), 10)
   assert.equal(gate._resolveReopenDelay({ eouProbability: 0.5 }), 50)
+})
+
+test('_resolveReopenDelay stretches reopen when inter-final gaps show paced IVR delivery', () => {
+  const { gate } = makeGate()
+  gate.finalGaps.push(1300, 1400, 1500)
+  const delay = gate._resolveReopenDelay({ eouProbability: 0.999 })
+  assert.ok(delay > 50)
+  assert.equal(delay, Math.round(1400 * 0.75))
 })
 
 test('short first final defers max-wait clock until second final', () => {
@@ -278,4 +364,32 @@ test('max_wait flush respects reply connector deadline cap', async () => {
   await new Promise((r) => setTimeout(r, 80))
   assert.equal(commits.length, 1)
   assert.equal(commits[0].namoGate.reason, 'max_wait')
+})
+
+test('smart turn incomplete vetoes commit until more audio arrives', async () => {
+  const audio = new Float32Array(16000)
+  const smartTurnDetector = {
+    predict: async () => ({ probability: 0.1, complete: false, inferenceMs: 1 })
+  }
+  const { gate, commits } = makeGate({
+    caps: {
+      [Capabilities.VOIP_NAMO_EOU_THRESHOLD]: 0.85,
+      [Capabilities.VOIP_NAMO_MIN_WAIT_MS]: 0,
+      [Capabilities.VOIP_NAMO_MAX_WAIT_MS]: 30000,
+      [Capabilities.VOIP_NAMO_EMIT_STABLE_MS]: 0,
+      [Capabilities.VOIP_NAMO_VAD_ENABLE]: false,
+      [Capabilities.VOIP_SMART_TURN_ENABLE]: true,
+      [Capabilities.VOIP_SMART_TURN_THRESHOLD]: 0.5
+    },
+    getSmartTurnAudio: () => audio,
+    smartTurnDetector
+  })
+  gate.onFinalBuffered()
+  await gate.decisionChain
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(commits.length, 0)
+  smartTurnDetector.predict = async () => ({ probability: 0.9, complete: true, inferenceMs: 1 })
+  gate._enqueueFlush('model_complete', { eouProbability: 0.95, incompleteProbability: 0.05, inferenceMs: 1 })
+  await gate.decisionChain
+  assert.equal(commits.length, 1)
 })

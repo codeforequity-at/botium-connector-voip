@@ -53,6 +53,8 @@ class NamoTurnGate {
     setLastVadSpeechEndAt,
     getSpeechEndAtMs,
     getReplyConnectorDeadlineAtMs,
+    getSmartTurnAudio,
+    smartTurnDetector,
     eventEmitter,
     sessionId,
     _info,
@@ -69,6 +71,13 @@ class NamoTurnGate {
     this._setLastVadSpeechEndAt = setLastVadSpeechEndAt
     this._getSpeechEndAtMs = getSpeechEndAtMs || (() => null)
     this._getReplyConnectorDeadlineAtMs = getReplyConnectorDeadlineAtMs || (() => null)
+    this._getSmartTurnAudio = getSmartTurnAudio || (() => null)
+    this.smartTurnDetector = smartTurnDetector || null
+    this.smartTurnThreshold = numberCapability(caps, Capabilities.VOIP_SMART_TURN_THRESHOLD, 0.5, { min: 0, max: 1 })
+    this.smartTurnEnabled = booleanCapability(caps, Capabilities.VOIP_SMART_TURN_ENABLE, true) &&
+      !!this.smartTurnDetector
+    this._turnJoinActive = false
+    this._smartTurnInitPromise = null
     this.eventEmitter = eventEmitter
     this.sessionId = sessionId
     this._info = _info
@@ -83,6 +92,9 @@ class NamoTurnGate {
     this.reopenMs = numberCapability(caps, Capabilities.VOIP_NAMO_REOPEN_MS, 800, { min: 0 })
     this.reopenFastMs = numberCapability(caps, Capabilities.VOIP_NAMO_REOPEN_FAST_MS, 250, { min: 0 })
     this.reopenFastEou = numberCapability(caps, Capabilities.VOIP_NAMO_REOPEN_FAST_EOU, 0.99, { min: 0, max: 1 })
+    this.reopenAdaptiveEnable = booleanCapability(caps, Capabilities.VOIP_NAMO_REOPEN_ADAPTIVE_ENABLE, true)
+    this.reopenAdaptiveFactor = numberCapability(caps, Capabilities.VOIP_NAMO_REOPEN_ADAPTIVE_FACTOR, 0.75, { min: 0.1, max: 1 })
+    this.reopenAdaptiveMinSamples = numberCapability(caps, Capabilities.VOIP_NAMO_REOPEN_ADAPTIVE_MIN_SAMPLES, 2, { min: 1, max: MAX_GAP_SAMPLES })
     this.questionMinChars = numberCapability(caps, Capabilities.VOIP_NAMO_QUESTION_MIN_CHARS, 28, { min: 0 })
     this.minSegmentChars = numberCapability(caps, Capabilities.VOIP_NAMO_MIN_SEGMENT_CHARS, 12, { min: 0 })
     this.maxWaitVadExtensionMs = numberCapability(caps, Capabilities.VOIP_NAMO_MAX_WAIT_VAD_EXTENSION_MS, 1500, { min: 0 })
@@ -96,6 +108,7 @@ class NamoTurnGate {
 
     this.pendingStartedAt = null
     this.candidateVersion = 0
+    this._failed = false
     this.decisionTimer = null
     this.maxWaitTimer = null
     this.questionFlushTimer = null
@@ -103,6 +116,8 @@ class NamoTurnGate {
     this.emitStableVersion = 0
     this.reopenTimer = null
     this.finalGaps = []
+    this.speechTimelineGaps = []
+    this._lastSpeechEndSec = null
     this.lastFinalAt = null
     this.lastCommittedAt = null
     this.lastAgentDtmfAt = null
@@ -120,6 +135,109 @@ class NamoTurnGate {
   }
 
   get _messages () { return this._getMessages() || [] }
+
+  get turnJoinActive () {
+    return !!(this.turnState || this.timersActive)
+  }
+
+  _syncTurnJoinActive () {
+    const active = this.turnJoinActive
+    if (active === this._turnJoinActive) return
+    this._turnJoinActive = active
+    if (!this.eventEmitter) return
+    try {
+      this.eventEmitter.emit('voip.turnJoinActive', {
+        sessionId: this.sessionId,
+        active,
+        turnState: this.turnState,
+        bufferedChunks: this._messages.length
+      })
+    } catch (_) {}
+  }
+
+  _smartTurnSkippableReason (reason) {
+    const r = String(reason || '')
+    return r === 'force_flush' || r === 'namo_failed'
+  }
+
+  async _awaitSmartTurnReady () {
+    if (!this.smartTurnEnabled || !this._smartTurnInitPromise) return true
+    try {
+      await this._smartTurnInitPromise
+    } catch (_) {
+      /* disable handled in init().catch */
+    }
+    return !!(this.smartTurnDetector && this.smartTurnEnabled)
+  }
+
+  async _guardSmartTurnThenFlush (reason, result) {
+    if (this._failed || !this._messages.length) return
+    if (this._smartTurnSkippableReason(reason) || !this.smartTurnEnabled) {
+      this._flushPending(reason, result)
+      return
+    }
+    const smartTurnReady = await this._awaitSmartTurnReady()
+    if (!smartTurnReady) {
+      this._flushPending(reason, result)
+      return
+    }
+    const audio = this._getSmartTurnAudio()
+    if (!audio || audio.length === 0) {
+      this._flushPending(reason, result)
+      return
+    }
+    try {
+      const prediction = await this.smartTurnDetector.predict(audio)
+      const complete = Number(prediction.probability) >= this.smartTurnThreshold
+      this._info('smart_turn_commit_check', {
+        sessionId: this.sessionId,
+        reason,
+        probability: Number(prediction.probability.toFixed(6)),
+        threshold: this.smartTurnThreshold,
+        complete,
+        inferenceMs: prediction.inferenceMs,
+        skipped: prediction.skipped || null,
+        bufferedChunks: this._messages.length
+      })
+      if (complete) {
+        this._flushPending(reason, result)
+        return
+      }
+      this._info('smart_turn_hold_commit', {
+        sessionId: this.sessionId,
+        reason,
+        probability: Number(prediction.probability.toFixed(6)),
+        threshold: this.smartTurnThreshold,
+        bufferedChunks: this._messages.length,
+        turnState: this.turnState
+      })
+      if (this.turnState === TURN_SOFT_ENDED) {
+        this._reopenTurn('smart_turn_incomplete')
+      } else if (!this.turnState) {
+        this._openTurnIfNeeded()
+      } else {
+        this.turnState = TURN_BUFFERING
+      }
+      this.pendingVadFlush = false
+      this.pendingVadResult = result || this.pendingVadResult
+      this.pendingVadReason = reason
+      this._startMaxWaitClockIfNeeded('smart_turn_hold')
+      this._scheduleDecision()
+      this._syncTurnJoinActive()
+    } catch (err) {
+      this._info('smart_turn_commit_check_error', {
+        sessionId: this.sessionId,
+        error: err && err.message
+      })
+      this._flushPending(reason, result)
+    }
+  }
+
+  _enqueueFlush (reason, result) {
+    this.decisionChain = this.decisionChain
+      .then(() => this._guardSmartTurnThenFlush(reason, result))
+      .catch(err => this._handleInferenceError(err))
+  }
 
   _shouldDeferMaxWaitClock () {
     if (this.pendingStartedAt != null) return false
@@ -157,12 +275,125 @@ class NamoTurnGate {
     this._armMaxWaitTimer(reason)
   }
 
+  _getEffectiveReplyDeadlineAtMs () {
+    if (this._hasPacedDeliveryRhythm() &&
+        (this._messages.length === 1 || this.turnState === TURN_SOFT_ENDED)) {
+      return null
+    }
+    return this._getReplyConnectorDeadlineAtMs()
+  }
+
+  _maxWaitRemainingMs () {
+    if (this.pendingStartedAt == null) return null
+    const { remainingMs } = computeMaxWaitRemainingMs({
+      anchorMs: this.pendingStartedAt,
+      maxWaitMs: this.maxWaitMs,
+      maxWaitExtended: this.maxWaitExtended,
+      vadExtensionMs: this.maxWaitVadExtensionMs,
+      deadlineAtMs: this._getEffectiveReplyDeadlineAtMs(),
+      now: Date.now()
+    })
+    return remainingMs
+  }
+
+  _segmentSpeechEndSec (message) {
+    if (!message) return null
+    for (const sd of sourceDataParts(message)) {
+      if (!sd) continue
+      const raw = (sd.data && sd.data.speechEndSec) != null ? sd.data.speechEndSec : sd.speechEndSec
+      const v = Number(raw)
+      if (Number.isFinite(v)) return v
+    }
+    return null
+  }
+
+  _recordSpeechTimelineGap () {
+    const last = this._messages[this._messages.length - 1]
+    const end = this._segmentSpeechEndSec(last)
+    if (!Number.isFinite(end)) return
+    if (this._lastSpeechEndSec != null) {
+      const gapMs = Math.round((end - this._lastSpeechEndSec) * 1000)
+      if (gapMs > 0 && gapMs < 120000) {
+        this.speechTimelineGaps.push(gapMs)
+        if (this.speechTimelineGaps.length > MAX_GAP_SAMPLES) {
+          this.speechTimelineGaps.shift()
+        }
+      }
+    }
+    this._lastSpeechEndSec = end
+  }
+
+  _medianSpeechGapMs () {
+    if (!this.speechTimelineGaps.length) return DEFAULT_MEDIAN_GAP_MS
+    const sorted = [...this.speechTimelineGaps].sort((a, b) => a - b)
+    const mid = Math.floor(sorted.length / 2)
+    return sorted.length % 2 === 0
+      ? (sorted[mid - 1] + sorted[mid]) / 2
+      : sorted[mid]
+  }
+
+  _pacedDeliveryMedianMs () {
+    const wallMed = this.finalGaps.length >= this.reopenAdaptiveMinSamples
+      ? this._medianGapMs()
+      : 0
+    const speechMed = this.speechTimelineGaps.length >= this.reopenAdaptiveMinSamples
+      ? this._medianSpeechGapMs()
+      : 0
+    return Math.max(wallMed, speechMed)
+  }
+
+  _hasPacedDeliveryRhythm () {
+    if (!this.reopenAdaptiveEnable) return false
+    const med = this._pacedDeliveryMedianMs()
+    if (med <= this.reopenFastMs * 2) return false
+    const samples = Math.max(this.finalGaps.length, this.speechTimelineGaps.length)
+    return samples >= this.reopenAdaptiveMinSamples
+  }
+
+  _shouldDeferPacedReopenCommit () {
+    if (!this.reopenAdaptiveEnable) return false
+    if (this._messages.length !== 1) return false
+    return this._hasPacedDeliveryRhythm()
+  }
+
+  _applyAdaptiveReopenFloor (baseDelay, median) {
+    if (!this.reopenAdaptiveEnable) return baseDelay
+    if (this.finalGaps.length < this.reopenAdaptiveMinSamples &&
+        this.speechTimelineGaps.length < this.reopenAdaptiveMinSamples) {
+      return baseDelay
+    }
+    if (this._messages.length !== 1) return baseDelay
+    const med = median ?? this._pacedDeliveryMedianMs()
+    if (med <= baseDelay) return baseDelay
+    const rhythm = Math.round(med * this.reopenAdaptiveFactor)
+    let delay = Math.max(baseDelay, rhythm)
+    delay = Math.min(delay, this.maxWaitMs)
+    if (delay > baseDelay) {
+      this._info('namo_reopen_delay_adaptive', {
+        sessionId: this.sessionId,
+        baseDelay,
+        delay,
+        medianGapMs: Number(med.toFixed(1)),
+        factor: this.reopenAdaptiveFactor
+      })
+    }
+    return delay
+  }
+
   _resolveReopenDelay (result) {
+    const hasRhythm = this._hasPacedDeliveryRhythm()
+    const median = hasRhythm ? this._pacedDeliveryMedianMs() : null
+    let base = this.reopenMs
     const eou = result && result.eouProbability
     if (Number.isFinite(eou) && eou >= this.reopenFastEou && !this._shouldHoldForVad()) {
-      return Math.min(this.reopenMs, this.reopenFastMs)
+      base = Math.min(this.reopenMs, this.reopenFastMs)
+      // Paced IVR menus: inter-final gaps are much longer than fast reopen — wait
+      // toward the observed rhythm so the next vad/stt chunk can reopen instead.
+      if (median != null && median > base * 2) {
+        base = this.reopenMs
+      }
     }
-    return this.reopenMs
+    return this._applyAdaptiveReopenFloor(base, median)
   }
 
   _shouldSkipReopenAfterEmitStable (_result) {
@@ -246,7 +477,9 @@ class NamoTurnGate {
   }
 
   onFinalBuffered () {
+    if (this._failed) return
     const gapMs = this._recordFinalGap()
+    this._recordSpeechTimelineGap()
     if (this.turnState === TURN_SOFT_ENDED) this._reopenTurn('stt_final')
     this._maybeSplitOnOutlierGap(gapMs)
     this._openTurnIfNeeded()
@@ -286,6 +519,7 @@ class NamoTurnGate {
     } else {
       this._armEmitStableTimer()
     }
+    this._syncTurnJoinActive()
   }
 
   forceFlush (reason) {
@@ -302,6 +536,7 @@ class NamoTurnGate {
 
   reset () {
     this.clearTimers()
+    this.candidateVersion++
     this.turnState = null
     this.pendingVadFlush = false
     this.pendingVadResult = null
@@ -311,6 +546,25 @@ class NamoTurnGate {
     this.lastEouProbability = null
     this.maxWaitExtended = false
     this.pendingStartedAt = null
+    this._syncTurnJoinActive()
+  }
+
+  /** Terminal failure: invalidate in-flight predicts and block further commits. */
+  failClosed () {
+    this._failed = true
+    this.clearTimers()
+    this.candidateVersion++
+    this.decisionChain = Promise.resolve()
+    this.turnState = null
+    this.pendingVadFlush = false
+    this.pendingVadResult = null
+    this.pendingVadReason = null
+    this.emitStableSatisfiedAt = null
+    this.lastDecisionComplete = false
+    this.lastEouProbability = null
+    this.maxWaitExtended = false
+    this.pendingStartedAt = null
+    this._syncTurnJoinActive()
   }
 
   get timersActive () {
@@ -321,6 +575,7 @@ class NamoTurnGate {
     if (this.turnState) return
     this.turnState = TURN_BUFFERING
     this.revision = 0
+    this._syncTurnJoinActive()
   }
 
   _reopenTurn (reason) {
@@ -341,12 +596,13 @@ class NamoTurnGate {
     if (this.pendingStartedAt != null) {
       this._armMaxWaitTimer()
     }
+    this._syncTurnJoinActive()
   }
 
   _softEndTurn (reason, result) {
     if (!this._messages.length) return
     if (!this._vadGateActive()) {
-      this._flushPending(reason, result)
+      this._enqueueFlush(reason, result)
       return
     }
     if (this.turnState === TURN_SOFT_ENDED) {
@@ -365,6 +621,7 @@ class NamoTurnGate {
       bufferedChunks: this._messages.length
     })
     this._armReopenTimer()
+    this._syncTurnJoinActive()
   }
 
   _vadGateActive () {
@@ -389,14 +646,10 @@ class NamoTurnGate {
       return
     }
     if (this._vadGateActive()) {
-      if (this._shouldSkipReopenAfterEmitStable(result)) {
-        this._flushPending(reason === 'model_complete' ? 'model_complete' : reason, result)
-        return
-      }
       this._softEndTurn(reason === 'model_complete' ? 'model_complete' : reason, result)
       return
     }
-    this._flushPending(reason, result)
+    this._enqueueFlush(reason, result)
   }
 
   _clearDecisionTimer () {
@@ -438,6 +691,20 @@ class NamoTurnGate {
   _armReopenTimer () {
     this._clearReopenTimer()
     if (!this._messages.length) return
+    if (this._shouldDeferPacedReopenCommit()) {
+      this._info('namo_reopen_defer_paced', {
+        sessionId: this.sessionId,
+        turnId: this.turnId,
+        medianWallGapMs: this.finalGaps.length
+          ? Number(this._medianGapMs().toFixed(1))
+          : null,
+        medianSpeechGapMs: this.speechTimelineGaps.length
+          ? Number(this._medianSpeechGapMs().toFixed(1))
+          : null,
+        bufferedChunks: this._messages.length
+      })
+      return
+    }
     const result = this.pendingVadResult
     const delay = this._resolveReopenDelay(result)
     const armedAt = Date.now()
@@ -456,13 +723,14 @@ class NamoTurnGate {
         revision: this.revision,
         bufferedChunks: this._messages.length
       })
-      this._flushPending(this.pendingVadReason || 'model_complete', this.pendingVadResult)
+      this._enqueueFlush(this.pendingVadReason || 'model_complete', this.pendingVadResult)
     }
     if (delay <= 0) {
       finish()
       return
     }
     this.reopenTimer = setTimeout(finish, delay)
+    this._syncTurnJoinActive()
   }
 
   _medianGapMs () {
@@ -516,6 +784,12 @@ class NamoTurnGate {
     const referenceAt = this.turnState ? this.lastFinalAt : this.lastCommittedAt
     if (referenceAt != null && !this.turnState) {
       const gapFromCommit = now - this.lastCommittedAt
+      if (gapFromCommit > 0) {
+        this.finalGaps.push(gapFromCommit)
+        if (this.finalGaps.length > MAX_GAP_SAMPLES) {
+          this.finalGaps.shift()
+        }
+      }
       this.lastFinalAt = now
       return gapFromCommit
     }
@@ -638,10 +912,11 @@ class NamoTurnGate {
       ? joinedResult
       : await this.detector.predict(lastText)
 
-    if (version !== this.candidateVersion) {
+    if (this._failed || version !== this.candidateVersion) {
       this._info('namo_cohesion_stale', {
         evaluatedVersion: version,
         currentVersion: this.candidateVersion,
+        failed: this._failed,
         bufferedChunks: this._messages.length
       })
       return false
@@ -684,7 +959,7 @@ class NamoTurnGate {
         sttConfidence: this._lastSegmentSttConfidence(),
         preview: joinedText.substring(0, 160)
       })
-      this._flushPending('model_complete', joinedResult)
+      this._enqueueFlush('model_complete', joinedResult)
       return true
     }
 
@@ -698,10 +973,6 @@ class NamoTurnGate {
         return false
       }
       const reason = forceQuestionFlush ? 'question_heuristic' : 'model_complete'
-      if (this._shouldSkipReopenAfterEmitStable(joinedResult)) {
-        this._flushPending(reason, joinedResult)
-        return true
-      }
       this._requestSemanticFlush(reason, joinedResult)
       return true
     }
@@ -725,7 +996,7 @@ class NamoTurnGate {
   _armMaxWaitTimer (armReason) {
     this._clearMaxWaitTimer()
     const now = Date.now()
-    const deadlineAtMs = this._getReplyConnectorDeadlineAtMs()
+    const deadlineAtMs = this._getEffectiveReplyDeadlineAtMs()
     const { remainingMs, cappedByDeadline } = computeMaxWaitRemainingMs({
       anchorMs: this.pendingStartedAt,
       maxWaitMs: this.maxWaitMs,
@@ -757,14 +1028,14 @@ class NamoTurnGate {
         action: 'flush',
         ...(cappedByDeadline ? { cappedByDeadline: true } : {})
       })
-      this._flushPending('max_wait')
+      this._enqueueFlush('max_wait')
     }
     if (remainingMs <= 0) {
       finishMaxWait()
       return
     }
     this.maxWaitTimer = setTimeout(() => {
-      const replyDeadline = this._getReplyConnectorDeadlineAtMs()
+      const replyDeadline = this._getEffectiveReplyDeadlineAtMs()
       if (Number.isFinite(replyDeadline) && Date.now() >= replyDeadline) {
         finishMaxWait()
         return
@@ -811,6 +1082,7 @@ class NamoTurnGate {
         strategy: HANDLING_EOU
       })
     }
+    this._syncTurnJoinActive()
   }
 
   _scheduleDecision () {
@@ -825,14 +1097,15 @@ class NamoTurnGate {
   }
 
   async _evaluateCandidate (version) {
-    if (!this._messages.length || version !== this.candidateVersion) return
+    if (this._failed || !this._messages.length || version !== this.candidateVersion) return
     const text = this._joinedText()
     const result = await this.detector.predict(text)
 
-    if (version !== this.candidateVersion) {
+    if (this._failed || version !== this.candidateVersion) {
       this._info('namo_decision_stale', {
         evaluatedVersion: version,
         currentVersion: this.candidateVersion,
+        failed: this._failed,
         inferenceMs: result.inferenceMs
       })
       return
@@ -907,15 +1180,30 @@ class NamoTurnGate {
     }
   }
 
+  _namoGateDecision (reason, result) {
+    if (result && Number.isFinite(result.eouProbability)) {
+      return result.eouProbability >= this.threshold ? 'complete' : 'incomplete'
+    }
+    if (reason === 'model_complete' || reason === 'question_heuristic' || reason === 'model_complete_vad') {
+      return 'complete'
+    }
+    if (String(reason || '').includes('incomplete')) return 'incomplete'
+    return 'complete'
+  }
+
   _joinedMessage (reason, result) {
     const first = this._messages[0]
     const sourceData = this._messages.flatMap(sourceDataParts)
+    const decision = this._namoGateDecision(reason, result)
     const message = {
       ...first,
       messageText: this._joinedText(),
       sourceData: sourceData.length === 1 ? sourceData[0] : sourceData,
       namoGate: {
         reason,
+        decision,
+        complete: decision === 'complete',
+        incomplete: decision === 'incomplete',
         committed: true,
         turnId: this.turnId,
         revision: this.revision,
@@ -936,7 +1224,7 @@ class NamoTurnGate {
   }
 
   _flushPending (reason, result) {
-    if (!this._messages.length) return
+    if (this._failed || !this._messages.length) return
     this.pendingVadFlush = false
     this.pendingVadResult = null
     this.pendingVadReason = null
@@ -985,6 +1273,7 @@ class NamoTurnGate {
     this.pendingVadResult = null
     this.pendingVadReason = null
     this._commitFlush(message)
+    this._syncTurnJoinActive()
   }
 
   _handleInferenceError (err) {
