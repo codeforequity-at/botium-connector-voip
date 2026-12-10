@@ -213,4 +213,6 @@ test('websocket close after a remote hangup without a recording is not an error'
   await wait(10)
   assert.equal(h.connector.end, true)
   assert.equal(h.messages.length, 0)
+  assert.equal(h.connector.callEnd.endedBy, 'remote')
+  assert.equal(h.connector.callEnd.connectDurationSec, 3)
 })

@@ -16,7 +16,16 @@ const { resolveTenVadModelPath, parseTenVadMetadata } = require('./turn-handlers
 const { resolveCedTinyModelPath } = require('./audio-tagging/ced-tiny-model')
 const { InboundLane } = require('./inbound/inbound-lane')
 const { InboundSceneClassifier } = require('./audio-tagging/inbound-scene-classifier')
-const { waitForOutboundAllowed } = require('./inbound/outbound-gate')
+const { waitForOutboundAllowed, gateHoldDisposition } = require('./inbound/outbound-gate')
+const { createCallSessionState, mapDisconnectReason } = require('./call-session-state')
+const {
+  makeStaleReplyError,
+  makeSupersededError,
+  makeDuplicateSuppressedError,
+  makeTerminalBlockedError,
+  makeStabilityExpiredError
+} = require('./outbound-disposition')
+const { waitForPromptStable } = require('./wait-prompt-stable')
 const {
   speechEndAtMsFromFinal,
   computeConnectorDeadlineMs,
@@ -210,7 +219,11 @@ const Capabilities = {
   VOIP_REPLY_BUDGET_MS: 'VOIP_REPLY_BUDGET_MS',
   VOIP_REPLY_COACH_RESERVE_MS: 'VOIP_REPLY_COACH_RESERVE_MS',
   VOIP_REPLY_WIRE_RESERVE_MS: 'VOIP_REPLY_WIRE_RESERVE_MS',
-  VOIP_OTS_LATENCY_PROFILE: 'VOIP_OTS_LATENCY_PROFILE'
+  VOIP_OTS_LATENCY_PROFILE: 'VOIP_OTS_LATENCY_PROFILE',
+  VOIP_TERMINAL_SIGNAL_ENABLE: 'VOIP_TERMINAL_SIGNAL_ENABLE',
+  VOIP_DTMF_GATE_QUIET_MS: 'VOIP_DTMF_GATE_QUIET_MS',
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 'VOIP_DTMF_GATE_MAX_WAIT_MS',
+  VOIP_DTMF_PROMPT_STABLE_MS: 'VOIP_DTMF_PROMPT_STABLE_MS'
 }
 
 const Defaults = {
@@ -288,7 +301,11 @@ const Defaults = {
   VOIP_REPLY_BUDGET_MS: 0,
   VOIP_REPLY_COACH_RESERVE_MS: 2500,
   VOIP_REPLY_WIRE_RESERVE_MS: 800,
-  VOIP_OTS_LATENCY_PROFILE: false
+  VOIP_OTS_LATENCY_PROFILE: false,
+  VOIP_TERMINAL_SIGNAL_ENABLE: true,
+  VOIP_DTMF_GATE_QUIET_MS: 6000,
+  VOIP_DTMF_GATE_MAX_WAIT_MS: 30000,
+  VOIP_DTMF_PROMPT_STABLE_MS: 1000
 }
 
 // Inject the Azure end-of-speech segmentation timeout into the STT body. botium-speech-processing
@@ -347,6 +364,15 @@ class BotiumConnectorVoip {
     this._speculativeTurnToken = 0
     this._sessionGeneration = 0
     this._convoStepListener = null
+    this._botCommitGeneration = 0
+    this._holdInboundForOutboundGate = false
+    this._inboundHeldForGate = []
+    this._callSession = null
+    this._terminalSignalEmitted = false
+    this._dtmfIntentToken = 0
+    this._voiceIntentToken = 0
+    this._lastWiredDtmf = null
+    this._userSaysInFlight = false
   }
 
   async Validate () {
@@ -478,6 +504,14 @@ class BotiumConnectorVoip {
     this.connected = false
     this.callDisconnected = false
     this.callEnd = null
+    this._callSession = createCallSessionState()
+    this._terminalSignalEmitted = false
+    this._botCommitGeneration = 0
+    this._holdInboundForOutboundGate = false
+    this._inboundHeldForGate = []
+    this._lastWiredDtmf = null
+    this._dtmfIntentToken = 0
+    this._voiceIntentToken = 0
     this.sipCallId = null
     this.convoStep = null
     this._lastBotSaysQueuedAt = null
@@ -503,6 +537,10 @@ class BotiumConnectorVoip {
     }
 
     const sendBotMsg = (botMsg) => {
+      if (this._holdInboundForOutboundGate && botMsg && !(botMsg instanceof Error)) {
+        this._inboundHeldForGate.push(botMsg)
+        return
+      }
       const queuedAt = Date.now()
       this._lastBotSaysQueuedAt = queuedAt
       this._lastBotSaysText = botMsg && botMsg.messageText ? String(botMsg.messageText) : null
@@ -591,11 +629,22 @@ class BotiumConnectorVoip {
     }
 
     const connector = this
+    const bumpBotCommitGeneration = () => {
+      connector._botCommitGeneration = (connector._botCommitGeneration || 0) + 1
+      if (connector.eventEmitter) {
+        connector.eventEmitter.emit('ivr.turn.committed', {
+          generation: connector._botCommitGeneration
+        })
+      }
+    }
+    connector._bumpBotCommitGeneration = bumpBotCommitGeneration
+    connector._queueTerminalBotMsg = (err) => sendBotMsg(err)
     connector._lastSttFinalAt = null
     connector._lastSttPartialAt = null
     connector._turnSpeechEndAtMs = null
     const flushBufferedBotMsgsImmediate = () => {
       if (!connector.botMsgs || connector.botMsgs.length === 0) return
+      bumpBotCommitGeneration()
       sendBotMsg(joinBotMsg(connector.botMsgs, connector.joinLastPrevMsg))
       connector.firstMsg = false
       connector.joinLastPrevMsg = connector.botMsgs[connector.botMsgs.length - 1]
@@ -648,12 +697,7 @@ class BotiumConnectorVoip {
 
     const commitNamoFlush = (botMsg) => {
       if (!connector.botMsgs || connector.botMsgs.length === 0) return
-      connector._botCommitGeneration = (connector._botCommitGeneration || 0) + 1
-      if (connector.eventEmitter) {
-        connector.eventEmitter.emit('ivr.turn.committed', {
-          generation: connector._botCommitGeneration
-        })
-      }
+      bumpBotCommitGeneration()
       sendBotMsg(botMsg)
       connector.firstMsg = false
       connector.joinLastPrevMsg = connector.botMsgs[connector.botMsgs.length - 1]
@@ -733,7 +777,12 @@ class BotiumConnectorVoip {
     const armJoinSilenceTimer = () => connector.turnHandler.onFinalBuffered()
 
     const sttEndRecovery = createSttEndRecovery({
-      recover: () => flushPendingBotMsgs('disconnect_timeout')
+      recover: () => {
+        flushPendingBotMsgs('disconnect_timeout')
+        if (connector.callDisconnected) {
+          connector._emitTerminalWaitBotSignal('peer_hangup', null)
+        }
+      }
     })
     this._sttEndRecovery = sttEndRecovery
 
@@ -743,6 +792,11 @@ class BotiumConnectorVoip {
     // final for the closing utterance. Must be called from every terminal
     // path before `this.end` is flipped.
     const flushPendingBotMsgs = (reason) => {
+      const signalDisconnectTerminal = () => {
+        if (reason === 'callinfo_disconnected') {
+          connector._emitTerminalWaitBotSignal('peer_hangup', null)
+        }
+      }
       if (connector._namoTurnFailed) {
         sttEndRecovery.clear()
         this.botMsgs = []
@@ -787,6 +841,7 @@ class BotiumConnectorVoip {
         this.lastPartialBotMsg = null
         this.psstRearmCount = 0
         this.psstFirstRearmAt = null
+        signalDisconnectTerminal()
         return
       }
 
@@ -807,6 +862,7 @@ class BotiumConnectorVoip {
         this.firstMsg = false
         this.joinLastPrevMsg = recovered
         this.lastPartialBotMsg = null
+        signalDisconnectTerminal()
         return
       }
 
@@ -817,6 +873,7 @@ class BotiumConnectorVoip {
         sttPartialCount: this.sttPartialCount || 0
       })
       debug(`flushPendingBotMsgs(${reason}): nothing buffered, no partial available (sttPartialCount=${this.sttPartialCount || 0})`)
+      signalDisconnectTerminal()
     }
     // Expose on the instance so Stop() (outside this closure) can call it as a final safety net.
     this._flushPendingBotMsgs = flushPendingBotMsgs
@@ -1310,6 +1367,7 @@ class BotiumConnectorVoip {
             // Mark connected so a later terminal error is delivered to the bot
             // conversation instead of triggering a (now pointless) setup retry.
             this.connected = true
+            if (this._callSession) this._callSession.markConnected()
             this.sipCallId = parsedData.sipCallId || null
             _info('callinfo_connected', { sessionId: this.sessionId, sipCallId: this.sipCallId })
             // Keep the dialog identifier visible as its own searchable lifecycle line,
@@ -1385,8 +1443,16 @@ class BotiumConnectorVoip {
             this._emitBufferedFullRecordIfAny('error_buffered')
             _info('ws_error_msg', { sessionId: this.sessionId, message: parsedData.message || null, code: parsedData.code || null })
             this.end = true
-            reject(new Error(`Error: ${parsedData.message}`))
-            sendBotMsg(new Error(`Error: ${parsedData.message}`))
+            if (this._callSession) {
+              this._callSession.markTerminal('worker_error', { message: parsedData.message || null })
+            }
+            const workerErr = new Error(`Error: ${parsedData.message}`)
+            if (this.connected) {
+              workerErr.isCallDisconnected = true
+              workerErr.disconnectReason = mapDisconnectReason('worker_error')
+            }
+            reject(workerErr)
+            sendBotMsg(workerErr)
           }
 
           // Per-turn audio stream: continuous PCM chunks received during the call.
@@ -1871,9 +1937,279 @@ class BotiumConnectorVoip {
     return true
   }
 
+  _terminalSignalEnabled () {
+    const v = this.caps && this.caps[Capabilities.VOIP_TERMINAL_SIGNAL_ENABLE]
+    return v !== false && v !== 'false' && v !== 0 && v !== '0'
+  }
+
+  _emitTerminalWaitBotSignal (reason, message) {
+    if (!this._terminalSignalEnabled()) return
+    if (this._terminalSignalEmitted) return
+    if (!this._callSession) return
+    const terminal = this._callSession.markTerminal(reason, { message: message || null })
+    this._terminalSignalEmitted = true
+    if (this.callEnd && this.callEnd.endedBy === 'remote') return
+    if (!this.connected && reason === 'peer_hangup') return
+    const err = new Error(message || `Call disconnected (${terminal.disconnectReason})`)
+    err.isCallDisconnected = true
+    err.disconnectReason = terminal.disconnectReason
+    err.voipTerminalReason = reason
+    if (typeof this._queueTerminalBotMsg === 'function') {
+      this._queueTerminalBotMsg(err)
+    } else {
+      this.queueBotSays(err)
+    }
+    _info('call_terminal_signal', {
+      sessionId: this.sessionId,
+      reason,
+      disconnectReason: terminal.disconnectReason
+    })
+  }
+
+  getCallState () {
+    return this._callSession
+      ? this._callSession.getCallState()
+      : { phase: 'setup', isTerminal: false, terminalReason: null, terminalAtMs: null }
+  }
+
+  getBotCommitGeneration () {
+    return this._botCommitGeneration || 0
+  }
+
+  hasBotTurnCommittedSince (snap) {
+    const baseline = Number(snap)
+    if (!Number.isFinite(baseline)) return false
+    return this.getBotCommitGeneration() > baseline
+  }
+
+  getPromptSnapshot () {
+    const now = Date.now()
+    const assembly = this.turnHandler && typeof this.turnHandler.getPromptAssemblySnapshot === 'function'
+      ? this.turnHandler.getPromptAssemblySnapshot()
+      : {}
+    const lastCommitAtMs = assembly.lastCommitAtMs
+    const lastSttFinalAtMs = this._lastSttFinalAt
+    const vadSpeechActive = !!(this.inboundLane && typeof this.inboundLane.blocksOutbound === 'function' &&
+      this.inboundLane.blocksOutbound({ musicDominant: false, hasSttPartials: false }))
+    const callState = this.getCallState()
+    return {
+      generation: this.getBotCommitGeneration(),
+      turnId: assembly.turnId,
+      revision: assembly.revision,
+      assemblyState: assembly.assemblyState || 'committed',
+      lastCommitAtMs,
+      lastSttFinalAtMs,
+      msSinceLastCommit: Number.isFinite(lastCommitAtMs) ? now - lastCommitAtMs : null,
+      msSinceLastSttFinal: Number.isFinite(lastSttFinalAtMs) ? now - lastSttFinalAtMs : null,
+      vadSpeechActive,
+      callTerminal: callState.isTerminal === true
+    }
+  }
+
+  _takeHeldInbound () {
+    const held = this._inboundHeldForGate || []
+    this._inboundHeldForGate = []
+    return held
+  }
+
+  _publishHeldInbound () {
+    const held = this._takeHeldInbound()
+    for (const botMsg of held) this.queueBotSays(botMsg)
+    return held.length
+  }
+
+  _dropHeldInbound (reason) {
+    const held = this._takeHeldInbound()
+    this._holdInboundForOutboundGate = false
+    if (held.length) {
+      _info('outbound_gate_absorbed_inbound', {
+        sessionId: this.sessionId,
+        reason,
+        count: held.length,
+        generation: this._botCommitGeneration || 0
+      })
+    }
+    return held.length
+  }
+
+  /** Held bot turns during an outbound gate: release to transcript at wire time. */
+  _releaseHeldInboundOnWire () {
+    const count = this._publishHeldInbound()
+    if (count > 0) {
+      _info('outbound_gate_released_inbound', {
+        sessionId: this.sessionId,
+        reason: 'wire',
+        count,
+        generation: this._botCommitGeneration || 0
+      })
+    }
+    return count
+  }
+
+  _isOutboundIntentCurrent (modality, token) {
+    if (modality === 'dtmf') return token === this._dtmfIntentToken
+    if (modality === 'voice') return token === this._voiceIntentToken
+    return true
+  }
+
+  _allocateOutboundIntent (modality) {
+    if (modality === 'dtmf') {
+      this._dtmfIntentToken += 1
+      return this._dtmfIntentToken
+    }
+    if (modality === 'voice') {
+      this._voiceIntentToken += 1
+      return this._voiceIntentToken
+    }
+    return 0
+  }
+
+  async _runOutboundValidation ({
+    msg,
+    inputType,
+    userSaysStartedAt,
+    meTurnIndex,
+    holdDisposition,
+    releasingGate,
+    intentModality,
+    intentToken,
+    isDtmfWire,
+    digitsForDupCheck
+  }) {
+    if (this._callSession && this._callSession.isTerminal()) {
+      if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+      throw makeTerminalBlockedError()
+    }
+    if (intentModality && !this._isOutboundIntentCurrent(intentModality, intentToken)) {
+      if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+      throw makeSupersededError()
+    }
+    const botCommitStale = holdDisposition === 'absorb'
+      ? false
+      : Number.isFinite(msg._botCommitSnap) &&
+        (this._botCommitGeneration || 0) > msg._botCommitSnap
+    let stale = null
+    if (holdDisposition !== 'publish' && msg && typeof msg.preWireCheck === 'function') {
+      try {
+        const verdict = await msg.preWireCheck({
+          waitedMs: Date.now() - userSaysStartedAt,
+          botCommitStale
+        })
+        if (verdict && verdict.stale) stale = verdict
+      } catch (checkErr) {
+        if (checkErr && checkErr.bargeInDiscarded) {
+          stale = { stale: true, error: checkErr }
+        } else {
+          debug(`preWireCheck failed, sending reply: ${checkErr.message || checkErr}`)
+        }
+      }
+    }
+    if (holdDisposition === 'unchanged' && !stale && botCommitStale) {
+      stale = { stale: true, error: makeStaleReplyError() }
+    }
+    if (isDtmfWire && digitsForDupCheck && this._lastWiredDtmf &&
+      this._lastWiredDtmf.digits === digitsForDupCheck &&
+      this._lastWiredDtmf.generation === (this._botCommitGeneration || 0)) {
+      _info('outbound_disposition', {
+        sessionId: this.sessionId,
+        disposition: 'duplicate_suppressed',
+        digits: digitsForDupCheck,
+        generation: this._botCommitGeneration || 0
+      })
+      if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+      throw makeDuplicateSuppressedError()
+    }
+    if (releasingGate && isDtmfWire && releasingGate.reason === 'max_wait' && releasingGate.sttOrSpeechActive) {
+      if (!stale && !botCommitStale && (!msg || typeof msg.preWireCheck !== 'function')) {
+        stale = { stale: true, error: makeStaleReplyError({ message: 'Reply discarded: inbound still active at DTMF gate deadline' }) }
+      }
+    }
+    if (stale) {
+      _info('reply_stale_before_wire', {
+        sessionId: this.sessionId,
+        inputType,
+        waitedMs: Date.now() - userSaysStartedAt,
+        botCommitSnap: msg._botCommitSnap,
+        botCommitGeneration: this._botCommitGeneration || 0,
+        disposition: stale.error && stale.error.voipOutboundDisposition
+      })
+      if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+      throw stale.error || makeStaleReplyError()
+    }
+  }
+
+  _noteDtmfWired (digits) {
+    this._lastWiredDtmf = {
+      digits,
+      generation: this._botCommitGeneration || 0,
+      atMs: Date.now()
+    }
+    _info('outbound_disposition', {
+      sessionId: this.sessionId,
+      disposition: 'sent',
+      wireKind: 'dtmf',
+      digits,
+      generation: this._lastWiredDtmf.generation
+    })
+  }
+
+  _isCallEndedForOutbound () {
+    return !!(this._callSession && this._callSession.isTerminal())
+  }
+
+  /**
+   * Call already ended: do not wire audio/DTMF; resolve UserSays so scripted/coach steps
+   * do not fail with stability or send errors.
+   */
+  _finishUserSaysOnCallEnded (resolve, { reject, meTurnIndex, trigger, msg } = {}) {
+    if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+    if (this.callEnd && this.callEnd.endedBy === 'remote') {
+      const err = new Error(describeCallEnd(this.callEnd))
+      if (reject) {
+        reject(err)
+        return
+      }
+      throw err
+    }
+    if (!this._holdInboundForOutboundGate) {
+      this._publishHeldInbound()
+    }
+    if (msg) {
+      msg.voipAgent = {
+        ...(msg.voipAgent && typeof msg.voipAgent === 'object' ? msg.voipAgent : {}),
+        skippedCallEnded: true,
+        suppressionReason: 'call_ended',
+        wireKind: 'none',
+        inputType: msg.voipAgent?.inputType || null
+      }
+    }
+    _info('outbound_disposition', {
+      sessionId: this.sessionId,
+      disposition: 'terminal_blocked',
+      trigger: trigger || 'call_ended',
+      cleanResolve: true
+    })
+    resolve()
+  }
+
+  _rejectUserSaysOutboundErr (reject, err, resolve, ctx) {
+    if (err && err.voipOutboundDisposition === 'terminal_blocked') {
+      this._finishUserSaysOnCallEnded(resolve, { reject, ...ctx, trigger: 'terminal_blocked' })
+      return true
+    }
+    if (this._isCallEndedForOutbound()) {
+      this._finishUserSaysOnCallEnded(resolve, { reject, ...ctx, trigger: 'call_ended' })
+      return true
+    }
+    reject(err)
+    return true
+  }
+
   async UserSays (msg) {
     debug('UserSays called')
     this._userSaysInFlight = true
+    this._holdInboundForOutboundGate = true
+    this._inboundHeldForGate = []
     const userSaysStartedAt = Date.now()
     const hasText = !!(msg && msg.messageText)
     const hasVoiceMedia = !!(msg && msg.media && msg.media.length > 0 && msg.media[0].buffer)
@@ -1931,7 +2267,7 @@ class BotiumConnectorVoip {
           const skipTtsForMixedInput = hasVoiceMedia
           debug(`UserSays routing: hasText=${hasText} hasVoiceMedia=${hasVoiceMedia} skipTtsForMixedInput=${skipTtsForMixedInput}`)
 
-          const isDtmfWire = hasDtmf || dtmfMatch
+          const isDtmfWire = hasDtmf || !!dtmfMatch
           const isPureDtmfPayload = isDtmfWire && !hasVoiceMedia && (
             !hasText || /^\s*<DTMF\b[^>]*>[\s\S]*<\/DTMF>\s*$/i.test(String(msg.messageText || '').trim())
           )
@@ -1945,6 +2281,8 @@ class BotiumConnectorVoip {
             const t = this._lastSttPartialAt
             return _.isFinite(t) && (Date.now() - t) < partialMs
           }
+          const intentModality = isDtmfWire ? 'dtmf' : (willSendTtsOrMedia ? 'voice' : null)
+          const intentToken = intentModality ? this._allocateOutboundIntent(intentModality) : 0
 
           const awaitOutboundGate = async () => {
             if (!this._isHalfDuplexEnabled() || !this.inboundLane) return null
@@ -1965,7 +2303,9 @@ class BotiumConnectorVoip {
               quietMs: _.isFinite(quietMs) && quietMs > 0 ? quietMs : 430,
               softMaxWaitMs: _.isFinite(softMaxWaitMs) && softMaxWaitMs > 0 ? softMaxWaitMs : 5000,
               hardMaxWaitMs: _.isFinite(hardMaxWaitMs) && hardMaxWaitMs > 0 ? hardMaxWaitMs : 5000,
-              hasRecentSttPartial
+              hasRecentSttPartial,
+              shouldAbort: () => !this._isOutboundIntentCurrent(intentModality, intentToken) ||
+                (this._callSession && this._callSession.isTerminal())
             })
             if (gate.reason === 'max_wait' && gate.sttOrSpeechActive) {
               _info('outbound_gate_forced', { sessionId: this.sessionId, ...gate })
@@ -2001,7 +2341,9 @@ class BotiumConnectorVoip {
               softMaxWaitMs: dtmfHard,
               hardMaxWaitMs: dtmfHard,
               refuseWhenBlocked: true,
-              hasRecentSttPartial
+              hasRecentSttPartial,
+              shouldAbort: () => !this._isOutboundIntentCurrent('dtmf', intentToken) ||
+                (this._callSession && this._callSession.isTerminal())
             })
             if (gate.allowed && gate.reason === 'inbound_quiet') {
               gate.quietMs = this.inboundLane.msSinceSpeechSilent()
@@ -2011,63 +2353,105 @@ class BotiumConnectorVoip {
           }
 
           let dtmfGateResult = null
+          let voiceGateResult = null
           if (willSendTtsOrMedia) {
-            await awaitOutboundGate()
+            voiceGateResult = await awaitOutboundGate()
           }
           if (isDtmfWire) {
             dtmfGateResult = await awaitDtmfOutboundGate()
           }
 
-          // Last-moment freshness check, generic across wire kinds and IVRs. The gates above can
-          // hold the reply for seconds; any bot turn committed meanwhile makes the reply stale
-          // (it answered an earlier, possibly partial prompt). The caller supplies msg.preWireCheck;
-          // when it reports stale, nothing goes on the wire and UserSays rejects so the caller can
-          // regenerate against the merged bot text.
-          const botCommitStale =
-            Number.isFinite(msg._botCommitSnap) &&
-            (this._botCommitGeneration || 0) > msg._botCommitSnap
-          let stale = null
-          if (msg && typeof msg.preWireCheck === 'function') {
-            try {
-              const verdict = await msg.preWireCheck({
-                waitedMs: Date.now() - userSaysStartedAt,
-                botCommitStale
-              })
-              if (verdict && verdict.stale) stale = verdict
-            } catch (checkErr) {
-              if (checkErr && checkErr.bargeInDiscarded) {
-                stale = { stale: true, error: checkErr }
-              } else {
-                debug(`preWireCheck failed, sending reply: ${checkErr.message || checkErr}`)
-              }
-            }
-          }
-          if (!stale && botCommitStale) {
-            stale = {
-              stale: true,
-              error: new Error('Reply discarded before wire: newer bot turn committed during outbound gate')
-            }
-            stale.error.bargeInDiscarded = true
-            stale.error.receiptStale = true
-          }
-          if (stale) {
-            _info('reply_stale_before_wire', {
-              sessionId: this.sessionId,
-              inputType,
-              waitedMs: Date.now() - userSaysStartedAt,
-              botCommitSnap: msg._botCommitSnap,
-              botCommitGeneration: this._botCommitGeneration || 0
+          if (this._isCallEndedForOutbound()) {
+            return this._finishUserSaysOnCallEnded(resolve, {
+              reject,
+              meTurnIndex,
+              trigger: 'post_gate',
+              msg
             })
-            // This UserSays never reached the wire: give back its turn-audio slot so the
-            // next real reply keeps aligned with the server's me-step indices.
-            if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
-            return reject(stale.error || new Error('Reply discarded before wire: newer bot speech arrived'))
           }
 
-          const suppressDtmfSend = () => {
-            if (!dtmfGateResult || dtmfGateResult.allowed !== false) return false
-            return true
+          const releasingGate = isDtmfWire ? dtmfGateResult : voiceGateResult
+          const holdDisposition = gateHoldDisposition(releasingGate)
+          if (holdDisposition === 'absorb') {
+            if (Number.isFinite(msg._botCommitSnap)) {
+              msg._botCommitSnap = this._botCommitGeneration || 0
+            }
+            _info('outbound_gate_reply_kept', {
+              sessionId: this.sessionId,
+              reason: releasingGate && releasingGate.reason,
+              waitedMs: releasingGate && releasingGate.waitedMs,
+              botCommitSnap: msg._botCommitSnap,
+              heldCount: (this._inboundHeldForGate || []).length
+            })
+          } else {
+            this._publishHeldInbound()
+            this._holdInboundForOutboundGate = false
           }
+
+          if (isDtmfWire) {
+            const stableMs = parseInt(this.caps[Capabilities.VOIP_DTMF_PROMPT_STABLE_MS], 10)
+            const budgetMs = parseInt(this.caps[Capabilities.VOIP_REPLY_BUDGET_MS], 10)
+            const stableWait = await waitForPromptStable({
+              stableMs,
+              deadlineMs: Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : dtmfGateResult?.waitedMs + 2000,
+              getSnapshot: () => this.getPromptSnapshot(),
+              shouldAbort: () => !this._isOutboundIntentCurrent('dtmf', intentToken) ||
+                (this._callSession && this._callSession.isTerminal())
+            })
+            if (!stableWait.stable && stableMs > 0) {
+              _info('voip_prompt_stability_expired', { sessionId: this.sessionId, ...stableWait })
+              if (this._isCallEndedForOutbound()) {
+                return this._finishUserSaysOnCallEnded(resolve, {
+                  reject,
+                  meTurnIndex,
+                  trigger: 'prompt_stability',
+                  msg
+                })
+              }
+              if (msg && typeof msg.preWireCheck === 'function') {
+                await this._runOutboundValidation({
+                  msg,
+                  inputType,
+                  userSaysStartedAt,
+                  meTurnIndex,
+                  holdDisposition: 'unchanged',
+                  releasingGate,
+                  intentModality: 'dtmf',
+                  intentToken,
+                  isDtmfWire: true,
+                  digitsForDupCheck: null
+                })
+              }
+              if (meTurnIndex != null) this._meTurnAudioOrdinal = meTurnIndex - 1
+              throw makeStabilityExpiredError()
+            }
+          }
+
+          const pendingDigits = (() => {
+            if (msg && msg.buttons && msg.buttons.length > 0) {
+              return sanitizeDtmfDigits(msg.buttons[0].payload)
+            }
+            if (msg && msg.messageText) {
+              const m = msg.messageText.match(/<DTMF>([^<]+)<\/DTMF>/i)
+              if (m && m[1]) return sanitizeDtmfDigits(m[1])
+            }
+            return null
+          })()
+
+          await this._runOutboundValidation({
+            msg,
+            inputType,
+            userSaysStartedAt,
+            meTurnIndex,
+            holdDisposition,
+            releasingGate,
+            intentModality,
+            intentToken,
+            isDtmfWire,
+            digitsForDupCheck: pendingDigits
+          })
+
+          const suppressDtmfSend = () => dtmfGateResult && dtmfGateResult.allowed === false
 
           // Stamp `msg.voipAgent` at the moment bytes leave the WebSocket so
           // the coach can place the agent turn on the recording timeline.
@@ -2093,6 +2477,14 @@ class BotiumConnectorVoip {
             this._captureAgentWire(msg.voipAgent, inputType)
           }
           const sendAgentWire = (request) => {
+            if (this._isCallEndedForOutbound()) {
+              this._finishUserSaysOnCallEnded(resolve, { reject, meTurnIndex, trigger: 'pre_wire', msg })
+              return false
+            }
+            this._releaseHeldInboundOnWire()
+            if (Number.isFinite(msg._botCommitSnap)) {
+              msg._botCommitSnap = this._botCommitGeneration || 0
+            }
             this._sendUserSaysWs(request)
             this._markReplyTrace({ sendAudioAtMs: Date.now() })
             this._logReplyTrace('wire_sent')
@@ -2103,6 +2495,7 @@ class BotiumConnectorVoip {
             // there would drop wallPipeline entirely and collapse the reply-delay breakdown into a
             // single "Audio send" bucket on the UI.
             this._finalizeWallPipeline(msg.voipAgent)
+            return true
           }
           const recordDtmfSuppressed = (digits) => {
             const payload = {
@@ -2142,14 +2535,15 @@ class BotiumConnectorVoip {
               sessionId: this.sessionId
             })
             stampAgentWire('dtmf', digits.length * DTMF_AGENT_BAR_MS_PER_DIGIT, { digitCount: digits.length, dtmfDigits: digits })
-            sendAgentWire(request)
+            if (!sendAgentWire(request)) return
+            this._noteDtmfWired(digits)
             // Wait for DTMF playback plus at least one audioStream flush before slicing turn audio.
             duration = dtmfTurnAudioWaitMs(digits.length) / 1000
           } else if (msg && msg.messageText) {
           // Check for DTMF tag in messageText: <DTMF>1234</DTMF>
-            const dtmfMatch = msg.messageText.match(/<DTMF>([^<]+)<\/DTMF>/i)
-            if (dtmfMatch && dtmfMatch[1]) {
-              const rawDigits = dtmfMatch[1]
+            const dtmfMatchInner = msg.messageText.match(/<DTMF>([^<]+)<\/DTMF>/i)
+            if (dtmfMatchInner && dtmfMatchInner[1]) {
+              const rawDigits = dtmfMatchInner[1]
               const digits = sanitizeDtmfDigits(rawDigits)
               if (!digits) {
                 debug(`sendDtmf skipped: no valid DTMF digits after sanitizing <DTMF> content (raw length=${String(rawDigits).length})`)
@@ -2169,7 +2563,8 @@ class BotiumConnectorVoip {
                 sessionId: this.sessionId
               })
               stampAgentWire('dtmf', digits.length * DTMF_AGENT_BAR_MS_PER_DIGIT, { digitCount: digits.length, dtmfDigits: digits })
-              sendAgentWire(request)
+              if (!sendAgentWire(request)) return
+              this._noteDtmfWired(digits)
               // Wait for DTMF playback plus at least one audioStream flush before slicing turn audio.
               duration = dtmfTurnAudioWaitMs(digits.length) / 1000
             } else if (!skipTtsForMixedInput) {
@@ -2226,7 +2621,7 @@ class BotiumConnectorVoip {
                     ttsSynthMs,
                     textLength: msg.messageText ? msg.messageText.length : 0
                   })
-                  sendAgentWire(request)
+                  if (!sendAgentWire(request)) return
                 } else {
                   return reject(new Error('TTS failed, response is empty'))
                 }
@@ -2249,7 +2644,7 @@ class BotiumConnectorVoip {
             }
             // Stamp now; `requestedDurationMs` is backfilled once media metadata is parsed.
             stampAgentWire('media', 0, { mediaUri: msg.media[0].mediaUri || null })
-            sendAgentWire(request)
+            if (!sendAgentWire(request)) return
             msg.attachments.push({
               name: msg.media[0].mediaUri,
               mimeType: msg.media[0].mimeType,
@@ -2279,15 +2674,22 @@ class BotiumConnectorVoip {
           // recording to catch up with playback (no latency for TTS or DTMF). The
           // heard-trace telemetry (voip_reply_trace_heard) is logged from the
           // agentPlaybackStarted handler once playback is audible on the recording.
+          if (this._isCallEndedForOutbound()) {
+            return this._finishUserSaysOnCallEnded(resolve, { reject, meTurnIndex, trigger: 'pre_resolve', msg })
+          }
           this._recordPendingTurnAudio(msg.voipAgent, requestedDurationMs, meTurnIndex)
           resolve()
-          } catch (err) {
-            reject(err)
-          }
-        }, 0)
+        } catch (err) {
+          this._rejectUserSaysOutboundErr(reject, err, resolve, { reject, meTurnIndex, msg })
+        }
+      }, 0)
       })
     } finally {
       this._userSaysInFlight = false
+      if (this._holdInboundForOutboundGate) {
+        this._publishHeldInbound()
+        this._holdInboundForOutboundGate = false
+      }
     }
   }
 

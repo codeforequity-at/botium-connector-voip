@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { waitForOutboundAllowed } = require('../src/inbound/outbound-gate')
+const { waitForOutboundAllowed, gateHoldDisposition } = require('../src/inbound/outbound-gate')
 
 const silentLane = (silentForMs = 500) => ({
   speechActive: false,
@@ -92,4 +92,33 @@ test('waitForOutboundAllowed holds while TEN VAD reports speech active until har
   assert.equal(gate.reason, 'max_wait')
   assert.equal(gate.sttOrSpeechActive, true)
   assert.ok(gate.waitedMs >= 150)
+})
+
+test('waitForOutboundAllowed can refuse when blocked at deadline', async () => {
+  const gate = await waitForOutboundAllowed({
+    inboundLane: speechLane(),
+    quietMs: 50,
+    softMaxWaitMs: 60,
+    hardMaxWaitMs: 120,
+    refuseWhenBlocked: true,
+    hasRecentSttPartial: () => false,
+    pollMs: 15
+  })
+  assert.equal(gate.allowed, false)
+  assert.equal(gate.reason, 'blocked_at_deadline')
+})
+
+test('gateHoldDisposition defers inbound until wire while a sending gate waited', () => {
+  assert.equal(gateHoldDisposition({ allowed: true, reason: 'inbound_quiet' }), 'absorb')
+  assert.equal(gateHoldDisposition({ allowed: true, reason: 'max_wait' }), 'absorb')
+})
+
+test('gateHoldDisposition publishes inbound when the gate refuses the reply', () => {
+  assert.equal(gateHoldDisposition({ allowed: false, reason: 'blocked_at_deadline' }), 'publish')
+})
+
+test('gateHoldDisposition leaves the stale check in place when no gate ran', () => {
+  assert.equal(gateHoldDisposition(null), 'unchanged')
+  assert.equal(gateHoldDisposition(undefined), 'unchanged')
+  assert.equal(gateHoldDisposition({ reason: 'half_duplex_off' }), 'unchanged')
 })

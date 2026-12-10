@@ -396,6 +396,14 @@ class NamoTurnGate {
     return this._applyAdaptiveReopenFloor(base, median)
   }
 
+  _shouldSkipReopenAfterEmitStable (_result) {
+    // Emit-stable only means this sentence has sat still. A high end-of-utterance
+    // score means the sentence is finished ("press 1."), not that an IVR menu is
+    // finished. Skipping reopen here committed each option before the next one
+    // started (~0.7s later). Always keep the reopen window.
+    return false
+  }
+
   noteAgentDtmf () {
     this.lastAgentDtmfAt = Date.now()
     this._info('namo_agent_dtmf', { sessionId: this.sessionId, echoWindowMs: this.dtmfEchoMs })
@@ -1270,6 +1278,18 @@ class NamoTurnGate {
 
   _handleInferenceError (err) {
     this._onInferenceError(err)
+  }
+
+  getPromptAssemblySnapshot () {
+    let assemblyState = 'committed'
+    if (this.turnState === TURN_BUFFERING) assemblyState = 'open'
+    else if (this.turnState === TURN_SOFT_ENDED) assemblyState = 'soft_ended'
+    return {
+      turnId: this.turnId,
+      revision: this.revision,
+      assemblyState,
+      lastCommitAtMs: this.lastCommittedAt
+    }
   }
 }
 

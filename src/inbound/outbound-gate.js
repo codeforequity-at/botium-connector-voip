@@ -20,7 +20,8 @@ async function waitForOutboundAllowed ({
   maxWaitMs,
   pollMs = 50,
   hasRecentSttPartial = () => false,
-  refuseWhenBlocked = false
+  refuseWhenBlocked = false,
+  shouldAbort = () => false
 }) {
   const quiet = Math.max(0, Number(quietMs) || 430)
   const soft = Math.max(quiet, resolveMaxMs(softMaxWaitMs, maxWaitMs, 5000))
@@ -40,6 +41,9 @@ async function waitForOutboundAllowed ({
   }
 
   while (Date.now() < hardDeadline) {
+    if (shouldAbort()) {
+      return { waitedMs: Date.now() - start, allowed: false, reason: 'aborted', sttOrSpeechActive: isBlocked() }
+    }
     if (!inboundLane) {
       return { waitedMs: Date.now() - start, allowed: true, reason: 'no_lane' }
     }
@@ -67,4 +71,12 @@ async function waitForOutboundAllowed ({
   }
 }
 
-module.exports = { waitForOutboundAllowed }
+/**
+ * Bot turns committed while a reply is held for the outbound gate.
+ */
+function gateHoldDisposition (gate) {
+  if (!gate || typeof gate.allowed !== 'boolean') return 'unchanged'
+  return gate.allowed ? 'absorb' : 'publish'
+}
+
+module.exports = { waitForOutboundAllowed, gateHoldDisposition }
