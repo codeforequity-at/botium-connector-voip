@@ -165,11 +165,12 @@ class NamoTurnGate {
     return this.reopenMs
   }
 
-  _shouldSkipReopenAfterEmitStable (result) {
-    if (!this.emitStableSatisfiedAt || this.emitStableMs <= 0) return false
-    if (this._messages.length !== 1 || this._shouldHoldForVad()) return false
-    const eou = result && result.eouProbability
-    return Number.isFinite(eou) && eou >= this.threshold
+  _shouldSkipReopenAfterEmitStable (_result) {
+    // Emit-stable only means this sentence has sat still. A high end-of-utterance
+    // score means the sentence is finished ("press 1."), not that an IVR menu is
+    // finished. Skipping reopen here committed each option before the next one
+    // started (~0.7s later). Always keep the reopen window.
+    return false
   }
 
   noteAgentDtmf () {
@@ -988,6 +989,18 @@ class NamoTurnGate {
 
   _handleInferenceError (err) {
     this._onInferenceError(err)
+  }
+
+  getPromptAssemblySnapshot () {
+    let assemblyState = 'committed'
+    if (this.turnState === TURN_BUFFERING) assemblyState = 'open'
+    else if (this.turnState === TURN_SOFT_ENDED) assemblyState = 'soft_ended'
+    return {
+      turnId: this.turnId,
+      revision: this.revision,
+      assemblyState,
+      lastCommitAtMs: this.lastCommittedAt
+    }
   }
 }
 

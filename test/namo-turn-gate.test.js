@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { NamoTurnGate, TURN_SOFT_ENDED } = require('../src/turn-handlers/namo-turn-gate')
+const { NamoTurnGate, TURN_BUFFERING, TURN_SOFT_ENDED } = require('../src/turn-handlers/namo-turn-gate')
 
 const Capabilities = {
   VOIP_NAMO_EOU_THRESHOLD: 'VOIP_NAMO_EOU_THRESHOLD',
@@ -101,6 +101,30 @@ test('_looksLikeQuestionCandidate rejects short How can I fragment', () => {
     ),
     true
   )
+})
+
+test('getPromptAssemblySnapshot reflects turn state', () => {
+  const { gate } = makeGate()
+  gate.turnState = TURN_BUFFERING
+  let snap = gate.getPromptAssemblySnapshot()
+  assert.equal(snap.assemblyState, 'open')
+  gate.turnState = TURN_SOFT_ENDED
+  snap = gate.getPromptAssemblySnapshot()
+  assert.equal(snap.assemblyState, 'soft_ended')
+  gate.turnState = null
+  gate.lastCommittedAt = Date.now()
+  snap = gate.getPromptAssemblySnapshot()
+  assert.equal(snap.assemblyState, 'committed')
+})
+
+test('complete sentence after emit-stable still waits to reopen', () => {
+  const { gate, commits } = makeGate()
+  gate.emitStableMs = 280
+  gate.emitStableSatisfiedAt = Date.now()
+  assert.equal(gate._shouldSkipReopenAfterEmitStable({ eouProbability: 0.999 }), false)
+  gate._requestSemanticFlush('model_complete', { eouProbability: 0.999, incompleteProbability: 0.001, inferenceMs: 1 })
+  assert.equal(commits.length, 0)
+  assert.equal(gate.turnState, TURN_SOFT_ENDED)
 })
 
 test('_resolveReopenDelay uses fast reopen for high EOU', () => {

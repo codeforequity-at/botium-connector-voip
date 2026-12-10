@@ -109,6 +109,34 @@ module.exports = {
         type: 'string',
         required: false,
         advanced: true
+      },
+      {
+        name: 'VOIP_TERMINAL_SIGNAL_ENABLE',
+        label: 'Resolve WaitBotSays on call disconnect with terminal error',
+        type: 'boolean',
+        required: false,
+        advanced: true
+      },
+      {
+        name: 'VOIP_DTMF_GATE_QUIET_MS',
+        label: 'DTMF outbound gate quiet window (ms)',
+        type: 'int',
+        required: false,
+        advanced: true
+      },
+      {
+        name: 'VOIP_DTMF_GATE_MAX_WAIT_MS',
+        label: 'DTMF outbound gate max wait (ms)',
+        type: 'int',
+        required: false,
+        advanced: true
+      },
+      {
+        name: 'VOIP_DTMF_PROMPT_STABLE_MS',
+        label: 'DTMF prompt stability wait after last bot commit (ms, 0=off)',
+        type: 'int',
+        required: false,
+        advanced: true
       }
     ]
   },
