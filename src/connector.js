@@ -1948,9 +1948,11 @@ class BotiumConnectorVoip {
     if (!this._callSession) return
     const terminal = this._callSession.markTerminal(reason, { message: message || null })
     this._terminalSignalEmitted = true
-    if (this.callEnd && this.callEnd.endedBy === 'remote') return
     if (!this.connected && reason === 'peer_hangup') return
-    const err = new Error(message || `Call disconnected (${terminal.disconnectReason})`)
+    const errMessage = (this.callEnd && this.callEnd.endedBy === 'remote')
+      ? describeCallEnd(this.callEnd)
+      : (message || `Call disconnected (${terminal.disconnectReason})`)
+    const err = new Error(errMessage)
     err.isCallDisconnected = true
     err.disconnectReason = terminal.disconnectReason
     err.voipTerminalReason = reason
