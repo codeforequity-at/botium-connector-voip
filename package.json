@@ -39,7 +39,7 @@
   },
   "dependencies": {
     "@babel/runtime": "^7.9.2",
-    "@huggingface/transformers": "^4.2.0",
+    "@huggingface/transformers": "4.3.2",
     "axios": "^1.17.0",
     "debug": "^4.1.1",
     "lodash": "^4.18.1",
